@@ -1,0 +1,87 @@
+{
+  "front": {
+    "file": "front.png",
+    "w": 332,
+    "h": 374
+  },
+  "side": {
+    "file": "side.png",
+    "w": 396,
+    "h": 378
+  },
+  "back": {
+    "file": "back.png",
+    "w": 304,
+    "h": 371
+  },
+  "curious": {
+    "file": "curious.png",
+    "w": 253,
+    "h": 224
+  },
+  "happy": {
+    "file": "happy.png",
+    "w": 252,
+    "h": 230
+  },
+  "surprised": {
+    "file": "surprised.png",
+    "w": 240,
+    "h": 226
+  },
+  "sleep": {
+    "file": "sleep.png",
+    "w": 257,
+    "h": 194
+  },
+  "angry": {
+    "file": "angry.png",
+    "w": 216,
+    "h": 213
+  },
+  "walk": {
+    "file": "walk.png",
+    "w": 206,
+    "h": 191
+  },
+  "run": {
+    "file": "run.png",
+    "w": 224,
+    "h": 172
+  },
+  "jump": {
+    "file": "jump.png",
+    "w": 231,
+    "h": 190
+  },
+  "stretch": {
+    "file": "stretch.png",
+    "w": 222,
+    "h": 192
+  },
+  "play": {
+    "file": "play.png",
+    "w": 202,
+    "h": 167
+  },
+  "front_yawn": {
+    "file": "front_yawn.png",
+    "w": 332,
+    "h": 374
+  },
+  "front_happy": {
+    "file": "front_happy.png",
+    "w": 332,
+    "h": 374
+  },
+  "front_surprised": {
+    "file": "front_surprised.png",
+    "w": 332,
+    "h": 374
+  },
+  "front_angry": {
+    "file": "front_angry.png",
+    "w": 332,
+    "h": 374
+  }
+}

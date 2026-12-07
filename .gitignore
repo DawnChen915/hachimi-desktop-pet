@@ -1,0 +1,12 @@
+node_modules/
+.venv/
+__pycache__/
+dist/
+snapshot*.png
+*.log
+
+# 导入工具生成的预览动图
+assets/clips/preview/
+# 视频工具生成的原始视频不公开，只留下空文件夹（导入工具从这里读）
+assets/clips/raw/*
+!assets/clips/raw/.gitkeep

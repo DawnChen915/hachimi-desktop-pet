@@ -1,0 +1,31 @@
+{
+  "meow": [
+    "meow1.wav",
+    "meow2.wav",
+    "meow3.wav"
+  ],
+  "trill": [
+    "trill.wav"
+  ],
+  "yelp": [
+    "yelp.wav"
+  ],
+  "hiss": [
+    "hiss.wav"
+  ],
+  "huff": [
+    "huff.wav"
+  ],
+  "yawn": [
+    "yawn.wav"
+  ],
+  "nom": [
+    "nom.wav"
+  ],
+  "purr": [
+    "purr.wav"
+  ],
+  "thud": [
+    "thud.wav"
+  ]
+}

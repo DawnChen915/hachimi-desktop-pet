@@ -1,0 +1,72 @@
+{
+  "name": "hachimi-desktop-pet",
+  "productName": "桌宠哈基米",
+  "version": "0.1.0",
+  "description": "一只有自主行为的桌面宠物猫",
+  "main": "src/main/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "snapshot": "electron . --snapshot",
+    "test": "node --test \"tests/**/*.test.js\"",
+    "self-test": "electron . --self-test",
+    "dist": "electron-builder --win",
+    "dist:dir": "electron-builder --win --dir"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "koffi": "3.3.8"
+  },
+  "author": "哈基米",
+  "build": {
+    "appId": "com.hachimi.desktoppet",
+    "productName": "桌宠哈基米",
+    "copyright": "哈基米",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "package.json",
+      "src/main/**",
+      "src/renderer/**",
+      "assets/sprites/**",
+      "assets/icons/**",
+      "assets/sounds/**",
+      "assets/clips/clips.json",
+      "assets/clips/*.webp"
+    ],
+    "asarUnpack": [
+      "**/*.node"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icons/icon-256.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "桌宠哈基米",
+      "uninstallDisplayName": "桌宠哈基米",
+      "artifactName": "Hachimi-Setup-${version}.${ext}",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "include": "build/installer.nsh"
+    }
+  }
+}
