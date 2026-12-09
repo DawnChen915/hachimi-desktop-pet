@@ -17,7 +17,7 @@ GROUND_FRAC = 0.85
 ROW_SCALE = {1: 1.0, 2: 1.25, 3: 2.05}
 SPRITE_ROW = {
     'front': 1, 'side': 1, 'back': 1,
-    'front_yawn': 1, 'front_happy': 1, 'front_surprised': 1, 'front_angry': 1,
+    'front_yawn': 1, 'front_happy': 1, 'front_surprised': 1, 'front_angry': 1, 'front_curious': 1,
     'curious': 2, 'happy': 2, 'surprised': 2, 'sleep': 2, 'angry': 2,
     'walk': 3, 'run': 3, 'jump': 3, 'stretch': 3, 'play': 3,
 }
@@ -57,6 +57,13 @@ CLIPS = {
     'liedown': dict(batch=4, title='趴下', keyframe='front', last='sleep', loop=False, duration=(1.0, 2.2), facing='front'),
     'dizzy': dict(batch=4, title='摔晕了', keyframe='front', loop=False, duration=(1.6, 2.8), facing='front'),
     'air': dict(batch=4, title='腾空', keyframe='jump', loop=True, cycle=True, loop_len=(0.3, 1.5), facing='left'),
+    # 第五批：立体转身与丰富鼠标交互 / 日常动作
+    'turn': dict(batch=5, title='原地立体转身（左转右）', keyframe='side', last='side', last_flip=True, loop=False, duration=(0.45, 1.0), facing='left'),
+    'held': dict(batch=5, title='被拎起来悬空蹬腿', keyframe='front', loop=True, cycle=True, loop_len=(0.5, 2.0), facing='front'),
+    'curious': dict(batch=5, title='好奇歪头盯鼠标', keyframe='front_curious', loop=True, cycle=False, loop_len=(1.5, 4.0), facing='front'),
+    'paw': dict(batch=5, title='伸爪轻拍鼠标', keyframe='front_curious', loop=False, duration=(0.8, 1.5), facing='left'),
+    'nuzzle': dict(batch=5, title='撒娇蹭蹭', keyframe='front_happy', loop=False, duration=(1.2, 2.2), facing='front'),
+    'groom': dict(batch=5, title='舔毛洗脸', keyframe='front', loop=True, cycle=False, loop_len=(2.0, 4.5), facing='front'),
 }
 
 

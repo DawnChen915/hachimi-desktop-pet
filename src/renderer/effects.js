@@ -33,13 +33,18 @@ function unit(rect) {
   return rect.u ?? rect.h;
 }
 
+/** 相对基准高度（150px）的缩放比例，让不同体型下的粒子大小协调 */
+function fxScale(rect) {
+  return unit(rect) / 150;
+}
+
 /** 头顶偏一侧的位置：正面的姿势在右耳边（像设定图里那样），侧身的在脸那一侧 */
 function headCorner(rect, side) {
   if (side) return { x: rect.x + rect.w * (side > 0 ? 0.8 : 0.2), y: rect.y + rect.h * 0.1 };
   return { x: headX(rect) + unit(rect) * 0.29, y: rect.y + unit(rect) * 0.05 };
 }
 
-/** 放一个特效。kind: hearts（一串爱心）/ heart（一颗）/ shock / fish / z / anger / anger-small / huff / dizzy */
+/** 放一个特效。kind: hearts / heart / shock / fish / z / anger / anger-small / huff / dizzy / curious / paw / sweat */
 export function emit(kind, rect, { side = 0 } = {}) {
   if (!rect) return;
   const first = particles.length;
@@ -53,17 +58,19 @@ export function emit(kind, rect, { side = 0 } = {}) {
 function spawn(kind, rect, side) {
   const hx = headX(rect);
   const u = unit(rect);
+  const sc = fxScale(rect);
   switch (kind) {
     case 'hearts':
       for (let i = 0; i < 3; i++) {
         particles.push({
           kind: 'heart',
-          x: hx + (i - 1) * 24 + rand(-4, 4),
-          y: rect.y + rect.h * 0.12 + rand(-4, 6),
+          x: hx + (i - 1) * 24 * sc + rand(-4, 4) * sc,
+          y: rect.y + rect.h * 0.12 + rand(-4, 6) * sc,
           age: -i * 0.12, // 一颗接一颗冒出来
           life: 1.4,
-          size: rand(12, 16),
-          drift: rand(-10, 10),
+          size: rand(12, 16) * sc,
+          drift: rand(-10, 10) * sc,
+          sc,
         });
       }
       break;
@@ -74,21 +81,22 @@ function spawn(kind, rect, side) {
         y: rect.y + rect.h * 0.12,
         age: 0,
         life: 1.6,
-        size: rand(10, 14),
-        drift: rand(-10, 10),
+        size: rand(10, 14) * sc,
+        drift: rand(-10, 10) * sc,
+        sc,
       });
       break;
     case 'shock':
-      particles.push({ kind: 'shock', x: hx, y: rect.y + u * 0.3, r: u * 0.3, age: 0, life: 0.8 });
+      particles.push({ kind: 'shock', x: hx, y: rect.y + u * 0.3, r: u * 0.3, age: 0, life: 0.8, sc });
       break;
     case 'fish':
-      particles.push({ kind: 'fish', x: hx, y: rect.y + u * 0.47, age: 0, life: 1.6 });
+      particles.push({ kind: 'fish', x: hx, y: rect.y + u * 0.47, age: 0, life: 1.6, sc });
       break;
     case 'anger':
     case 'anger-small': {
       const big = kind === 'anger';
       const c = headCorner(rect, side);
-      particles.push({ kind: 'anger', x: c.x, y: c.y, size: big ? 13 : 9, pulses: big ? 3 : 2, age: 0, life: big ? 1.6 : 1.1 });
+      particles.push({ kind: 'anger', x: c.x, y: c.y, size: (big ? 13 : 9) * sc, pulses: big ? 3 : 2, age: 0, life: big ? 1.6 : 1.1 });
       break;
     }
     case 'huff': {
@@ -101,9 +109,9 @@ function spawn(kind, rect, side) {
             kind: 'puff',
             x,
             y: side ? rect.y + rect.h * 0.4 : rect.y + u * 0.42,
-            vx: dir * rand(30, 55),
-            vy: rand(-14, 4),
-            r: rand(3, 4.5),
+            vx: dir * rand(30, 55) * sc,
+            vy: rand(-14, 4) * sc,
+            r: rand(3, 4.5) * sc,
             age: -i * 0.06,
             life: 0.7,
           });
@@ -112,7 +120,7 @@ function spawn(kind, rect, side) {
       break;
     }
     case 'dizzy':
-      particles.push({ kind: 'dizzy', x: hx, y: rect.y + u * 0.02, rx: u * 0.3, age: 0, life: 2 });
+      particles.push({ kind: 'dizzy', x: hx, y: rect.y + u * 0.02, rx: u * 0.3, age: 0, life: 2, sc });
       break;
     case 'z':
       particles.push({
@@ -122,8 +130,35 @@ function spawn(kind, rect, side) {
         age: 0,
         life: 2.6,
         letter: zCount++ % 2 ? 'Z' : 'z',
+        sc,
       });
       break;
+    case 'curious': {
+      // 头顶一侧冒出可爱的小问号
+      const c = headCorner(rect, side);
+      particles.push({ kind: 'curious', x: c.x, y: c.y - 4 * sc, age: 0, life: 1.35, sc });
+      break;
+    }
+    case 'paw': {
+      // 朝鼠标那一侧弹出三道轻快爪痕弧线 + 一颗小闪星
+      const dir = side || 1;
+      particles.push({
+        kind: 'paw',
+        x: hx + dir * u * 0.34,
+        y: rect.y + u * 0.48,
+        dir,
+        age: 0,
+        life: 0.55,
+        sc,
+      });
+      break;
+    }
+    case 'sweat': {
+      // 被拎久了额角滑落一颗卡通小汗滴
+      const c = headCorner(rect, side);
+      particles.push({ kind: 'sweat', x: c.x + 2 * sc, y: c.y + 8 * sc, age: 0, life: 1.0, sc });
+      break;
+    }
   }
 }
 
@@ -172,6 +207,11 @@ export function update(dt, pose, rect, { grumpy = false, side = 0 } = {}) {
   for (let i = particles.length - 1; i >= 0; i--) {
     if (particles[i].age > particles[i].life) particles.splice(i, 1);
   }
+  return particles.length > 0;
+}
+
+export function hasParticles() {
+  return particles.length > 0;
 }
 
 export function draw(ctx, dpr) {
@@ -204,20 +244,30 @@ export function draw(ctx, dpr) {
       case 'dizzy':
         drawDizzy(ctx, p, k);
         break;
+      case 'curious':
+        drawCurious(ctx, p, k);
+        break;
+      case 'paw':
+        drawPaw(ctx, p, k);
+        break;
+      case 'sweat':
+        drawSweat(ctx, p, k);
+        break;
     }
   }
   ctx.globalAlpha = 1;
 }
 
 function drawZ(ctx, p, k) {
-  const size = 11 + 9 * k;
-  const x = p.x + 14 * k + 3 * Math.sin(p.age * 3);
-  const y = p.y - 54 * k;
+  const sc = p.sc ?? 1;
+  const size = (11 + 9 * k) * sc;
+  const x = p.x + (14 * k + 3 * Math.sin(p.age * 3)) * sc;
+  const y = p.y - 54 * k * sc;
   ctx.globalAlpha = Math.min(1, p.age / 0.3) * (1 - smoothstep((k - 0.55) / 0.45));
   ctx.font = `bold ${size.toFixed(1)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.lineWidth = 3;
+  ctx.lineWidth = 3 * sc;
   ctx.strokeStyle = 'rgba(255,255,255,0.9)';
   ctx.strokeText(p.letter, x, y);
   ctx.fillStyle = '#7d879e';
@@ -225,13 +275,14 @@ function drawZ(ctx, p, k) {
 }
 
 function drawHeartParticle(ctx, p, k) {
+  const sc = p.sc ?? 1;
   const pop = smoothstep(k / 0.15); // 冒出来时从小变大
   const s = p.size * (0.4 + 0.6 * pop);
-  const x = p.x + p.drift * k + 3 * Math.sin(p.age * 5);
-  const y = p.y - 48 * k;
+  const x = p.x + p.drift * k + 3 * sc * Math.sin(p.age * 5);
+  const y = p.y - 48 * k * sc;
   ctx.globalAlpha = 1 - smoothstep((k - 0.6) / 0.4);
   heartPath(ctx, x, y, s);
-  ctx.lineWidth = 2;
+  ctx.lineWidth = 2 * sc;
   ctx.strokeStyle = 'rgba(255,255,255,0.95)';
   ctx.stroke();
   ctx.fillStyle = '#ff6f91';
@@ -275,13 +326,14 @@ function drawShock(ctx, p, k) {
 
 function drawFish(ctx, p, k) {
   // 小鱼干从嘴边被一点点吃掉
+  const sc = p.sc ?? 1;
   const eaten = smoothstep((k - 0.35) / 0.6);
-  const size = 24 * (1 - eaten * 0.85);
+  const size = 24 * sc * (1 - eaten * 0.85);
   ctx.globalAlpha = Math.min(1, p.age / 0.15) * (1 - smoothstep((k - 0.85) / 0.15));
   ctx.font = `${size.toFixed(1)}px "Segoe UI Emoji", "Apple Color Emoji", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText('🐟', p.x + 14 * (1 - eaten), p.y + 2);
+  ctx.fillText('🐟', p.x + 14 * sc * (1 - eaten), p.y + 2 * sc);
 }
 
 function drawAnger(ctx, p, k) {
@@ -328,9 +380,10 @@ function drawDizzy(ctx, p, k) {
     stars.push({ x: p.x + Math.cos(a) * p.rx, y: p.y + Math.sin(a) * p.rx * 0.25, depth: Math.sin(a) });
   }
   stars.sort((a, b) => a.depth - b.depth); // 转到后面的先画、画小一点
+  const sc = p.sc ?? 1;
   for (const st of stars) {
-    starPath(ctx, st.x, st.y, 6.5 + 1.5 * st.depth);
-    ctx.lineWidth = 2;
+    starPath(ctx, st.x, st.y, (6.5 + 1.5 * st.depth) * sc);
+    ctx.lineWidth = 2 * sc;
     ctx.strokeStyle = 'rgba(255,255,255,0.9)';
     ctx.stroke();
     ctx.fillStyle = '#f6c431';
@@ -347,4 +400,77 @@ function starPath(ctx, x, y, r) {
     ctx.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr);
   }
   ctx.closePath();
+}
+
+function drawCurious(ctx, p, k) {
+  // 蓝色描边 Q 弹问号：弹起摇晃一下再淡掉
+  const sc = p.sc ?? 1;
+  const pop = smoothstep(k / 0.18);
+  const bounce = 1 + 0.18 * Math.sin(Math.PI * Math.min(k / 0.35, 1));
+  const x = p.x;
+  const y = p.y - 16 * k * sc;
+  const tilt = 0.16 * Math.sin(p.age * 9) * (1 - k);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(tilt);
+  ctx.scale(pop * bounce, pop * bounce);
+  ctx.globalAlpha = Math.min(1, p.age / 0.12) * (1 - smoothstep((k - 0.65) / 0.35));
+  ctx.font = `900 ${(22 * sc).toFixed(1)}px "Segoe UI", "Microsoft YaHei", sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.lineWidth = 4 * sc;
+  ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+  ctx.strokeText('?', 0, 0);
+  ctx.fillStyle = '#4e89f7';
+  ctx.fillText('?', 0, 0);
+  ctx.restore();
+}
+
+function drawPaw(ctx, p, k) {
+  // 三道轻快爪拍弧线 + 弹出小闪星
+  const sc = p.sc ?? 1;
+  const grow = smoothstep(k / 0.25);
+  ctx.globalAlpha = 1 - smoothstep((k - 0.45) / 0.55);
+  const spread = 12 * sc * (0.4 + 0.8 * grow);
+  for (const pass of [
+    { width: 4.5 * sc, color: 'rgba(255, 175, 195, 0.85)' },
+    { width: 2.2 * sc, color: '#ffffff' },
+  ]) {
+    ctx.lineWidth = pass.width;
+    ctx.strokeStyle = pass.color;
+    ctx.beginPath();
+    for (const off of [-1, 0, 1]) {
+      const ox = p.x + p.dir * 6 * sc * grow;
+      const oy = p.y + off * 7 * sc;
+      ctx.moveTo(ox - p.dir * spread * 0.5, oy - 7 * sc);
+      ctx.quadraticCurveTo(ox + p.dir * spread * 0.4, oy, ox - p.dir * spread * 0.2, oy + 8 * sc);
+    }
+    ctx.stroke();
+  }
+  // 小闪星点缀在拍击前沿
+  starPath(ctx, p.x + p.dir * (14 * sc + 8 * sc * grow), p.y - 10 * sc * grow, 5 * sc * (1 - 0.4 * k));
+  ctx.lineWidth = 1.6 * sc;
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.stroke();
+  ctx.fillStyle = '#ffd166';
+  ctx.fill();
+}
+
+function drawSweat(ctx, p, k) {
+  // 额角滑落的卡通水滴
+  const sc = p.sc ?? 1;
+  const x = p.x;
+  const y = p.y + 22 * k * k * sc;
+  const r = 4.5 * sc * (0.7 + 0.3 * smoothstep(k / 0.2));
+  ctx.globalAlpha = Math.min(1, p.age / 0.12) * (1 - smoothstep((k - 0.65) / 0.35));
+  ctx.beginPath();
+  ctx.moveTo(x, y - r * 1.8);
+  ctx.bezierCurveTo(x + r * 1.1, y - r * 0.2, x + r * 1.1, y + r, x, y + r);
+  ctx.bezierCurveTo(x - r * 1.1, y + r, x - r * 1.1, y - r * 0.2, x, y - r * 1.8);
+  ctx.closePath();
+  ctx.lineWidth = 2 * sc;
+  ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+  ctx.stroke();
+  ctx.fillStyle = '#6ec6ff';
+  ctx.fill();
 }

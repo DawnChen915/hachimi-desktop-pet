@@ -39,6 +39,29 @@ function isFullscreenWindow(win, displays) {
   return null;
 }
 
+/**
+ * 在按 Z-order（前→后）排列的可见窗口列表里，检查指定显示器上是否有未被遮挡的全屏窗口。
+ * 解决多屏场景“副屏在全屏看视频、焦点在主屏打字时副屏的猫不躲”的盲区。
+ */
+function fullscreenOnDisplay(windows, display) {
+  if (!windows || !display) return null;
+  const displays = [display];
+  for (const w of windows) {
+    if (!w || w.minimized || w.cloaked || DESKTOP_CLASSES.has(w.className)) continue;
+    const r = w.rect;
+    if (!r || r.width <= 0 || r.height <= 0) continue;
+    const b = display.bounds;
+    const overlaps = r.x + r.width > b.x + 20 && r.x < b.x + b.width - 20 && r.y + r.height > b.y + 20 && r.y < b.y + b.height - 20;
+    if (!overlaps) continue;
+    if (isFullscreenWindow(w, displays)) return w;
+    // 最靠前、覆盖该屏幕面积较大的非全屏普通窗口说明这块屏当前不是全屏占满状态
+    const area = Math.min(r.x + r.width, b.x + b.width) - Math.max(r.x, b.x);
+    const height = Math.min(r.y + r.height, b.y + b.height) - Math.max(r.y, b.y);
+    if (area * height > b.width * b.height * 0.25) return null;
+  }
+  return null;
+}
+
 let api; // undefined：还没载入；null：载入失败或不是 Windows
 
 function load() {
@@ -73,7 +96,7 @@ function load() {
  * 返回 { fullscreen, displayId, reason, hwnd }；displayId 为 null 表示说不清是哪块屏幕（D3D 游戏、演示模式），
  * hwnd 是那个全屏窗口的句柄（BigInt，说不清是哪个窗口时没有）。
  */
-function detectFullscreen(screen, ownHandles = [], target = null) {
+function detectFullscreen(screen, ownHandles = [], target = null, { displayId = null, windows = null } = {}) {
   const w = load();
   if (!w) return { fullscreen: false, displayId: null, reason: 'unavailable' };
 
@@ -83,20 +106,31 @@ function detectFullscreen(screen, ownHandles = [], target = null) {
     if (state[0] === QUNS_PRESENTATION_MODE) return { fullscreen: true, displayId: null, reason: 'presentation' };
   }
 
+  const displays = screen.getAllDisplays();
   const hwnd = target ?? w.foreground();
-  if (!hwnd || ownHandles.includes(BigInt(hwnd))) return { fullscreen: false, displayId: null, reason: 'none' };
-  const r = {};
-  if (!w.rect(hwnd, r)) return { fullscreen: false, displayId: null, reason: 'none' };
-  const buf = Buffer.alloc(512);
-  const n = w.className(hwnd, buf, 256);
-  const info = {
-    rect: screen.screenToDipRect(null, { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top }),
-    style: Number(w.style(hwnd, GWL_STYLE)),
-    className: buf.toString('utf16le', 0, Math.max(0, n) * 2),
-  };
-  const d = isFullscreenWindow(info, screen.getAllDisplays());
-  if (!d) return { fullscreen: false, displayId: null, reason: 'none' };
-  return { fullscreen: true, displayId: d.id, reason: info.className, hwnd: BigInt(hwnd) };
+  if (hwnd && !ownHandles.includes(BigInt(hwnd))) {
+    const r = {};
+    if (w.rect(hwnd, r)) {
+      const buf = Buffer.alloc(512);
+      const n = w.className(hwnd, buf, 256);
+      const info = {
+        rect: screen.screenToDipRect(null, { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top }),
+        style: Number(w.style(hwnd, GWL_STYLE)),
+        className: buf.toString('utf16le', 0, Math.max(0, n) * 2),
+      };
+      const d = isFullscreenWindow(info, displays);
+      if (d) return { fullscreen: true, displayId: d.id, reason: info.className, hwnd: BigInt(hwnd) };
+    }
+  }
+
+  // 多屏补漏：前台窗口不在猫所在屏幕时，检查猫所在屏幕上最靠前的可见窗口是否全屏
+  if (!target && displayId !== null && windows) {
+    const catDisp = displays.find((d) => d.id === displayId);
+    const hit = fullscreenOnDisplay(windows, catDisp);
+    if (hit) return { fullscreen: true, displayId: catDisp.id, reason: hit.className, hwnd: hit.id };
+  }
+
+  return { fullscreen: false, displayId: null, reason: 'none' };
 }
 
 /** BrowserWindow 的窗口句柄，换成和 GetForegroundWindow 一样的 BigInt */
@@ -105,4 +139,4 @@ function windowHandle(win) {
   return b.length >= 8 ? b.readBigUInt64LE(0) : BigInt(b.readUInt32LE(0));
 }
 
-module.exports = { isFullscreenWindow, detectFullscreen, windowHandle, WS_CAPTION, WS_MAXIMIZE };
+module.exports = { isFullscreenWindow, fullscreenOnDisplay, detectFullscreen, windowHandle, WS_CAPTION, WS_MAXIMIZE };

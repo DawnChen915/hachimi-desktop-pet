@@ -1,4 +1,4 @@
-// 主进程：透明置顶的小窗口、每帧驱动猫的大脑和身体、托盘、右键菜单。
+// 主进程：透明置顶的小窗口、每帧驱动猫的大脑和身体、窗口顶边停靠、多屏漫游、实体道具悬浮窗、托盘、右键菜单。
 // 猫怎么画、鼠标有没有点在猫身上，在渲染进程（src/renderer）里判断。
 
 const { app, BrowserWindow, Tray, Menu, ipcMain, screen, protocol, net, nativeImage, powerMonitor } = require('electron');
@@ -6,17 +6,25 @@ const path = require('path');
 const fs = require('fs');
 const { pathToFileURL } = require('url');
 const { Pet } = require('./pet');
-const { Brain } = require('./brain');
+const { Brain, BEHAVIORS } = require('./brain');
 const { Settings } = require('./settings');
+const { Memory } = require('./memory');
+const { catHeightFor, windowSize, boundsFor, boundsKey } = require('./layout');
+const { roamArea, unionBounds } = require('./displays');
+const { extractPlatforms, listVisibleWindows, queryWindowRect } = require('./windows');
+const { PropWorld } = require('./props');
+const { Logger } = require('./logger');
+const { CrashGuard } = require('./recovery');
 const { detectFullscreen, windowHandle } = require('./fullscreen');
 const { runSelfTest } = require('./selftest');
 
 const ROOT = path.resolve(__dirname, '..', '..');
-const CAT_HEIGHT = 150; // 坐姿正视图在屏幕上的高度，与 src/renderer/renderer.js 一致
 const CLIPS = loadClipMeta(); // 已导入的逐帧动画（assets/clips/clips.json）
-// 窗口大小：单张图的姿势 220×230 就够；逐帧动画里伸懒腰、吓一跳会伸得更远、跳得更高，按动画放大
-const { WIN_W, WIN_H } = windowSize(CLIPS);
 const TICK_HZ = 60;
+const HIDDEN_TICK_HZ = 2; // 窗口藏起来且不在空中时降到 2Hz，省电省 CPU
+const PLATFORM_SCAN_MS = 120; // 普通窗口顶边扫描周期（停靠中会按 60Hz 单窗追踪）
+const MEMORY_SAVE_MS = 60_000; // 记忆存档周期（有变化才落盘）
+const PROP_WIN_SIZE = 96; // 实体道具悬浮窗尺寸（DIP）
 const SOUND_LEVELS = { normal: 1, quiet: 0.35, off: 0 }; // 菜单“声音”的三档
 const THROW_WINDOW_MS = 100; // 松手前这么长时间内鼠标的移动算作“甩”的速度
 const FULLSCREEN_CHECK_MS = 1000; // 多久看一次有没有程序全屏
@@ -43,18 +51,42 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let win = null;
+let propWin = null;
+let propWinReady = false;
 let tray = null;
 let pet = null;
 let brain = null;
 let settings = null;
+let memory = null;
+let pendingGreeting = null;
+const props = new PropWorld();
+let logger = null;
+const crashGuard = new CrashGuard();
+let catHeight = catHeightFor(1);
+let winSize = windowSize(CLIPS, catHeight);
 let drag = null; // { offsetX, offsetY, samples: [{t, x, y}] }
 let lastTick = 0;
+let tickTimer = null;
+let tickIntervalMs = 0;
+let fullscreenTimer = null;
+let memoryTimer = null;
+let recoverTimer = null;
+let quitting = false;
 let lastBounds = '';
 let lastStateKey = '';
+let lastPropBounds = '';
+let lastPropDrawKey = '';
 let locked = false; // 锁屏或休眠中
 let userIdleSec = 0;
 let idleCheckedAt = 0;
 let fakeCursor = null; // 自测时用模拟的鼠标位置
+
+// 窗口顶边检测缓存
+let lastPlatformScanAt = 0;
+let visibleWindows = [];
+let platforms = [];
+const hwndMap = new Map(); // BigInt id -> koffi raw hwnd
+
 // 窗口显示与否：你手动藏起来了，或者有程序全屏（且设置里开着“全屏时躲起来”）就不显示
 let windowReady = false; // 页面第一次画好之前窗口不显示
 let hiddenByUser = false;
@@ -67,10 +99,38 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', callBack); // 再次启动时不开第二只，而是把现有的这只叫回来
+  app.on('before-quit', () => {
+    quitting = true;
+    clearInterval(tickTimer);
+    clearInterval(fullscreenTimer);
+    clearInterval(memoryTimer);
+    clearTimeout(recoverTimer);
+    if (memory && brain) {
+      memory.syncNeeds(brain.needs);
+      memory.save(true);
+    }
+    if (propWin && !propWin.isDestroyed()) propWin.destroy();
+  });
   app.whenReady().then(start);
 }
 
 function start() {
+  const userData = app.getPath('userData');
+  logger = new Logger(path.join(userData, 'logs', 'app.log'));
+  process.on('uncaughtException', (err) => {
+    console.error('[uncaughtException]', err);
+    logger.error('uncaughtException', err);
+  });
+  process.on('unhandledRejection', (err) => {
+    console.error('[unhandledRejection]', err);
+    logger.error('unhandledRejection', err instanceof Error ? err : String(err));
+  });
+  app.on('child-process-gone', (_e, details) => {
+    if (details.reason !== 'clean-exit') {
+      logger.warn('child-process-gone', details);
+    }
+  });
+
   protocol.handle('app', (request) => {
     const { pathname } = new URL(request.url);
     const filePath = path.normalize(path.join(ROOT, decodeURIComponent(pathname)));
@@ -80,13 +140,31 @@ function start() {
     return net.fetch(pathToFileURL(filePath).toString());
   });
 
-  settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
+  settings = new Settings(path.join(userData, 'settings.json'));
+  const scale = effectiveScale();
+  catHeight = catHeightFor(scale);
+  winSize = windowSize(CLIPS, catHeight);
+
   const wa = screen.getPrimaryDisplay().workArea;
   pet = new Pet(homeX(wa), wa.y + wa.height);
+  pet.setScale(scale);
   if (SNAPSHOT_PATH) {
     brain = null; // 自检时让猫保持不动
   } else {
-    brain = new Brain({ durations: clipDurations(CLIPS), loops: clipLoops(CLIPS) });
+    let initialNeeds = null;
+    if (!SELF_TEST) {
+      memory = new Memory(path.join(userData, 'memory.json'));
+      const session = memory.beginSession();
+      initialNeeds = session.needs;
+      pendingGreeting = session.greeting;
+      memory.save();
+    }
+    brain = new Brain({
+      durations: clipDurations(CLIPS),
+      loops: clipLoops(CLIPS),
+      ...(initialNeeds ?? {}),
+      getPersonality: memory ? () => memory.personality : null,
+    });
     if (!SELF_TEST) pet.teleport(homeX(wa), dropY(wa)); // 登场：从屏幕上方掉到任务栏上
   }
 
@@ -96,9 +174,22 @@ function start() {
   powerMonitor.on('suspend', () => (locked = true));
   powerMonitor.on('resume', () => (locked = false));
 
+  // 显示器插拔或缩放变化时刷新窗口位置和尺寸，避免停在屏幕外或 DPI 错位
+  screen.on('display-metrics-changed', onDisplayChanged);
+  screen.on('display-removed', onDisplayChanged);
+
   createWindow();
   createTray();
   registerIpc();
+  if (memory && !memoryTimer) {
+    memoryTimer = setInterval(() => {
+      if (memory && brain) {
+        memory.syncNeeds(brain.needs);
+        memory.save();
+        refreshTray();
+      }
+    }, MEMORY_SAVE_MS);
+  }
   // 帧循环等页面画好第一帧（pet:ready）再开始，不然登场的下落会在窗口出现前就结束
 }
 
@@ -120,26 +211,63 @@ function clipLoops(clips) {
   return Object.fromEntries(Object.entries(clips).filter(([, c]) => c.loop).map(([name, c]) => [name, c.duration]));
 }
 
-/** 窗口要装得下每个动画伸得最远的一帧（左右都要，因为会镜像），头顶再留些地方给特效 */
-function windowSize(clips) {
-  let side = 110 - 8;
-  let top = 230 - 12;
-  for (const c of Object.values(clips)) {
-    const s = CAT_HEIGHT / c.unit;
-    side = Math.max(side, c.anchorX * s, (c.cellW - c.anchorX) * s);
-    top = Math.max(top, c.anchorY * s);
+function effectiveScale() {
+  if (SELF_TEST) return 1;
+  if (SNAPSHOT_PATH) {
+    const n = Number(args.scale);
+    return Number.isFinite(n) && n > 0 ? n : 1;
   }
-  return { WIN_W: 2 * Math.ceil(side + 8), WIN_H: Math.ceil(top + 12) };
+  return settings.get('scale');
+}
+
+function effectiveOpacity() {
+  return SELF_TEST || SNAPSHOT_PATH ? 1 : settings.get('opacity');
+}
+
+function effectiveClickThrough() {
+  return SELF_TEST || SNAPSHOT_PATH ? false : settings.get('clickThrough');
+}
+
+function effectivePerchOnWindows() {
+  return SELF_TEST || SNAPSHOT_PATH ? false : settings.get('perchOnWindows');
+}
+
+function effectiveMultiMonitor() {
+  return SELF_TEST || SNAPSHOT_PATH ? false : settings.get('multiMonitor');
+}
+
+function ownHandles() {
+  const out = [];
+  if (win && !win.isDestroyed()) out.push(windowHandle(win));
+  if (propWin && !propWin.isDestroyed()) out.push(windowHandle(propWin));
+  return out;
+}
+
+function desiredTickMs() {
+  if (!win || win.isDestroyed() || SELF_TEST || drag || pet.busy || props.active) return 1000 / TICK_HZ;
+  return win.isVisible() ? 1000 / TICK_HZ : 1000 / HIDDEN_TICK_HZ;
+}
+
+function syncTickRate() {
+  if (!lastTick) return;
+  const ms = Math.round(desiredTickMs());
+  if (ms === tickIntervalMs) return;
+  clearInterval(tickTimer);
+  tickIntervalMs = ms;
+  tickTimer = setInterval(tick, tickIntervalMs);
 }
 
 function startTicking() {
-  if (lastTick) return;
+  if (lastTick) {
+    syncTickRate();
+    return;
+  }
   lastTick = performance.now();
-  setInterval(tick, 1000 / TICK_HZ);
+  syncTickRate();
 }
 
 function homeX(wa) {
-  return wa.x + wa.width - WIN_W / 2 - 80;
+  return wa.x + wa.width - winSize.width / 2 - 80;
 }
 
 function dropY(wa) {
@@ -149,8 +277,12 @@ function dropY(wa) {
 // ---------- 窗口 ----------
 
 function createWindow() {
-  win = new BrowserWindow({
-    ...boundsFor(pet),
+  windowReady = false;
+  lastBounds = '';
+  lastStateKey = '';
+
+  const w = new BrowserWindow({
+    ...boundsFor(pet, winSize),
     transparent: true,
     backgroundColor: '#00000000',
     frame: false,
@@ -166,65 +298,304 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       sandbox: true,
-      backgroundThrottling: false, // 窗口不在前台时动画也要继续跑
+      backgroundThrottling: false, // 窗口不在前台时动画也要继续跑（藏起来时由主进程主动暂停）
       autoplayPolicy: 'no-user-gesture-required', // 不用先点一下页面就能出声
     },
   });
+  win = w;
 
-  // 默认整个窗口都“点不到”，鼠标移动仍转发给页面，
-  // 页面发现鼠标停在猫身上时再关掉穿透。
-  // 自测时连移动也不转发：只认自测注入的鼠标事件，你真实的鼠标在旁边晃不会被当成摸头
-  win.setIgnoreMouseEvents(true, { forward: !SELF_TEST });
+  applyMouseIgnore(w);
 
-  win.webContents.on('console-message', (event) => {
+  w.webContents.on('console-message', (event) => {
+    if (event.level === 'error') logger?.error('[renderer]', event.message);
     if (SNAPSHOT_PATH || SELF_TEST || DEBUG || event.level === 'error') console.log('[renderer]', event.message);
   });
-  win.webContents.on('render-process-gone', (_e, details) => {
+  w.webContents.on('render-process-gone', (_e, details) => {
     console.error('[renderer gone]', details.reason, details.exitCode, new Date().toISOString());
+    logger?.error('render-process-gone', details);
+    if (w !== win || quitting || details.reason === 'clean-exit' || SELF_TEST || SNAPSHOT_PATH) return;
+    scheduleRecover();
   });
 
-  win.loadURL('app://pet/src/renderer/index.html');
-  win.once('ready-to-show', () => {
+  w.loadURL('app://pet/src/renderer/index.html');
+  w.once('ready-to-show', () => {
+    if (w !== win) return;
     windowReady = true;
     applyVisibility();
-    // 截图自检时不管全屏，免得截到一片空白
-    if (!SNAPSHOT_PATH) setInterval(checkFullscreen, FULLSCREEN_CHECK_MS);
+    // 截图自检时不管全屏，免得截到一片空白；全屏检查全局只启一个定时器
+    if (!SNAPSHOT_PATH && !fullscreenTimer) {
+      fullscreenTimer = setInterval(checkFullscreen, FULLSCREEN_CHECK_MS);
+    }
   });
-  // 藏起来的猫不出声
-  win.on('show', sendVolume);
-  win.on('hide', sendVolume);
-  win.on('closed', () => {
-    win = null;
+  // 藏起来的猫不出声、暂停渲染并降频；重新显示时补齐位置与状态
+  w.on('show', () => {
+    if (w !== win) return;
+    lastBounds = '';
+    lastStateKey = '';
+    syncWindowBounds(false);
+    sendState(true);
+    sendVolume();
+    sendActive(true);
+    syncTickRate();
+  });
+  w.on('hide', () => {
+    if (w !== win) return;
+    if (props.active) {
+      props.clear();
+      hidePropWindow();
+    }
+    sendVolume();
+    sendActive(false);
+    syncTickRate();
+  });
+  w.on('closed', () => {
+    if (w === win) win = null;
   });
 }
 
-function boundsFor(p) {
-  // 猫的 x 是窗口水平中心，y 是脚底 = 窗口底边。
-  // 每次都带上宽高：跨不同缩放比例的显示器移动时，只设位置会让窗口越变越大。
-  return { x: Math.round(p.x - WIN_W / 2), y: Math.round(p.y - WIN_H), width: WIN_W, height: WIN_H };
+/** 轻量透明道具悬浮窗（懒创建，仅在扔小鱼干 / 蓝毛线球 / 可视逗猫棒期间显示） */
+function ensurePropWindow() {
+  if (propWin && !propWin.isDestroyed()) return propWin;
+  propWinReady = false;
+  lastPropBounds = '';
+  lastPropDrawKey = '';
+  const pw = new BrowserWindow({
+    x: 0,
+    y: 0,
+    width: PROP_WIN_SIZE,
+    height: PROP_WIN_SIZE,
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    focusable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'prop-preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  pw.setIgnoreMouseEvents(true);
+  pw.loadURL('app://pet/src/renderer/prop.html');
+  pw.webContents.once('did-finish-load', () => {
+    propWinReady = true;
+    lastPropDrawKey = '';
+  });
+  pw.on('closed', () => {
+    if (pw === propWin) {
+      propWin = null;
+      propWinReady = false;
+    }
+  });
+  propWin = pw;
+  return pw;
 }
 
-/** 猫所在显示器的工作区；工作区底边就是地面（任务栏上沿） */
+function hidePropWindow() {
+  if (propWin && !propWin.isDestroyed() && propWin.isVisible()) {
+    propWin.hide();
+  }
+  lastPropBounds = '';
+  lastPropDrawKey = '';
+}
+
+function syncPropOverlay() {
+  const snap = props.snapshot();
+  if (!snap || !win || !win.isVisible()) {
+    hidePropWindow();
+    return;
+  }
+  const pw = ensurePropWindow();
+  if (!propWinReady) return;
+  const disp = displayFor(snap.x, snap.y);
+  const b = {
+    x: Math.round(snap.x - PROP_WIN_SIZE / 2),
+    y: Math.round(snap.y - PROP_WIN_SIZE / 2),
+    width: PROP_WIN_SIZE,
+    height: PROP_WIN_SIZE,
+  };
+  const bKey = boundsKey(b, disp.scaleFactor);
+  if (bKey !== lastPropBounds) {
+    lastPropBounds = bKey;
+    pw.setBounds(b);
+  }
+  const drawKey = `${snap.type}|${snap.angle}|${snap.fade}`;
+  if (drawKey !== lastPropDrawKey) {
+    lastPropDrawKey = drawKey;
+    pw.webContents.send('prop:draw', snap);
+  }
+  if (!pw.isVisible()) pw.showInactive();
+}
+
+function scheduleRecover() {
+  clearTimeout(recoverTimer);
+  recoverTimer = null;
+  drag = null;
+  windowReady = false;
+  lastBounds = '';
+  lastStateKey = '';
+  if (win && !win.isDestroyed()) win.destroy();
+  win = null;
+
+  const plan = crashGuard.recordCrash();
+  if (!plan.recover) {
+    logger?.error('渲染进程短时间内多次崩溃，已暂停自动恢复；可点击托盘“叫它回来”手动重启', plan);
+    refreshTray();
+    return;
+  }
+  logger?.warn(`将在 ${plan.delayMs}ms 后自动重建窗口（第 ${plan.attempt} 次尝试）`);
+  recoverTimer = setTimeout(() => {
+    recoverTimer = null;
+    if (!quitting && !win) createWindow();
+  }, plan.delayMs);
+}
+
+function applyMouseIgnore(target = win) {
+  if (!target || target.isDestroyed()) return;
+  if (SELF_TEST) {
+    // 自测时连移动也不转发：只认自测注入的鼠标事件，你真实的鼠标在旁边晃不会被当成摸头
+    target.setIgnoreMouseEvents(true, { forward: false });
+    return;
+  }
+  if (effectiveClickThrough()) {
+    target.setIgnoreMouseEvents(true);
+  } else {
+    // 默认整个窗口都“点不到”，鼠标移动仍转发给页面，页面发现鼠标停在猫身上时再关掉穿透
+    target.setIgnoreMouseEvents(true, { forward: true });
+  }
+}
+
+function displayFor(x, y) {
+  return screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y - 60) });
+}
+
+/** 猫所在显示器的活动区（开启多屏漫游时相邻屏幕内侧开放） */
 function areaFor(x, y) {
-  const wa = screen.getDisplayNearestPoint({ x: Math.round(x), y: Math.round(y - 60) }).workArea;
-  return { left: wa.x, right: wa.x + wa.width, top: wa.y, bottom: wa.y + wa.height };
+  return roamArea(screen.getAllDisplays(), x, y, { allowCross: effectiveMultiMonitor() });
+}
+
+/** 扫描当前屏幕上可供落脚的可见程序窗口顶边；停靠在某窗口上时按 60Hz 单窗快跟 */
+function refreshPlatforms(now, area) {
+  if (!effectivePerchOnWindows()) {
+    platforms = [];
+    if (pet?.perched) pet.leavePerch();
+    return platforms;
+  }
+  if (now - lastPlatformScanAt >= PLATFORM_SCAN_MS) {
+    lastPlatformScanAt = now;
+    visibleWindows = listVisibleWindows(screen, ownHandles());
+    hwndMap.clear();
+    for (const w of visibleWindows) hwndMap.set(w.id, w.hwnd);
+    platforms = extractPlatforms(visibleWindows, area, {
+      minWidth: Math.max(170, pet.edgeMargin * 2 + 16),
+      headroom: Math.round(catHeight * 0.65),
+    });
+  } else if (pet?.perched) {
+    // 60Hz 追踪用户拖动中的停靠窗口，猫咪丝滑跟着窗口移动
+    const idx = platforms.findIndex((p) => p.id === pet.perchId);
+    const rawHwnd = hwndMap.get(pet.perchId);
+    if (idx >= 0 && rawHwnd) {
+      const r = queryWindowRect(screen, pet.perchId, rawHwnd);
+      const minHead = area.top + Math.round(catHeight * 0.65);
+      if (r && r.y >= minHead && r.y <= area.bottom - 36 && r.width >= 160) {
+        const prev = platforms[idx];
+        const left = Math.max(r.x, area.left);
+        const right = Math.min(r.x + r.width, area.right);
+        if (right - left >= Math.max(150, pet.edgeMargin * 1.5)) {
+          platforms[idx] = { ...prev, left, right, top: r.y, width: right - left };
+        } else {
+          platforms.splice(idx, 1);
+        }
+      } else {
+        platforms.splice(idx, 1);
+      }
+    }
+  }
+  return platforms;
+}
+
+function syncWindowBounds(sizeChanged = false) {
+  if (!win || win.isDestroyed() || !pet) return;
+  const display = displayFor(pet.x, pet.y);
+  const bounds = boundsFor(pet, winSize);
+  const key = boundsKey(bounds, display.scaleFactor);
+  if (!sizeChanged && key === lastBounds) return;
+  lastBounds = key;
+  if (sizeChanged) {
+    win.setResizable(true);
+    win.setBounds(bounds);
+    win.setResizable(false);
+  } else {
+    win.setBounds(bounds);
+  }
+}
+
+function onDisplayChanged() {
+  if (!pet) return;
+  lastBounds = '';
+  lastPlatformScanAt = 0;
+  const area = areaFor(pet.x, pet.y);
+  if (!area.openLeft && pet.x < area.left + pet.edgeMargin) pet.x = area.left + pet.edgeMargin;
+  if (!area.openRight && pet.x > area.right - pet.edgeMargin) pet.x = area.right - pet.edgeMargin;
+  if (pet.y > area.bottom) pet.y = area.bottom;
+  if (win && !win.isDestroyed() && win.isVisible()) syncWindowBounds(false);
 }
 
 // ---------- 每帧 ----------
 
 function tick() {
   const now = performance.now();
-  const dt = Math.min((now - lastTick) / 1000, 0.05);
+  const rawDt = (now - lastTick) / 1000;
   lastTick = now;
-  if (!win) return;
+  if (!win || win.isDestroyed()) return;
 
+  const visible = win.isVisible();
+  // 隐藏且无物理运动时进入低功耗 tick：只慢速推进大脑需求，不轮询鼠标、不设窗口边界、不发渲染消息
+  if (!visible && !SELF_TEST && !drag && !pet.busy) {
+    const dt = Math.min(rawDt, 1);
+    const area = areaFor(pet.x, pet.y);
+    if (brain) brain.update(dt * BRAIN_SPEED, pet, brainEnv(now, area, false, []));
+    pet.update(dt, area, []);
+    pet.takeEvents();
+    if (brain) {
+      for (const e of brain.takeEvents()) {
+        for (const fn of brainWatchers) fn(e);
+      }
+    }
+    syncTickRate();
+    return;
+  }
+
+  const dt = Math.min(rawDt, 0.05);
   if (drag) followCursor(now);
   const area = areaFor(pet.x, pet.y);
-  if (brain) brain.update(dt * BRAIN_SPEED, pet, brainEnv(now, area));
-  pet.update(dt, area);
+  const curPlatforms = refreshPlatforms(now, area);
+  const cursor = fakeCursor ? fakeCursor() : screen.getCursorScreenPoint();
 
-  const bounds = boundsFor(pet);
-  const key = `${bounds.x},${bounds.y}`;
+  // 更新实体道具物理并同步道具悬浮窗
+  if (props.active) {
+    const pArea = areaFor(props.prop.x, props.prop.y);
+    props.update(dt, pArea, cursor);
+    props.takeEvents();
+    // 逗猫棒提前结束追逐时同步收起可视化逗猫棒
+    if (props.prop?.type === 'wand' && brain && brain.current?.name !== 'chase' && brain.reaction?.name !== 'chase') {
+      if (brain.clock >= brain.playUntil) props.clear();
+    }
+  }
+  syncPropOverlay();
+
+  if (brain) brain.update(dt * BRAIN_SPEED, pet, brainEnv(now, area, true, curPlatforms, cursor));
+  pet.update(dt, area, curPlatforms);
+
+  const bounds = boundsFor(pet, winSize);
+  const key = boundsKey(bounds, area.scaleFactor);
   if (key !== lastBounds) {
     lastBounds = key;
     win.setBounds(bounds);
@@ -236,12 +607,34 @@ function tick() {
     if (e.type === 'land') {
       win.webContents.send('pet:fx', { type: 'land', speed: e.speed });
       brain?.onLand(e.speed);
+      if (pendingGreeting && brain) {
+        const g = pendingGreeting;
+        pendingGreeting = null;
+        brain.greet(g);
+      }
     }
+    if (e.type === 'perch') memory?.record('perch');
   }
   if (brain) {
     for (const e of brain.takeEvents()) {
       if (e.type === 'fx') win.webContents.send('pet:fx', { type: e.fx });
       if (e.type === 'sound') win.webContents.send('pet:fx', { type: 'sound', name: e.name });
+      if (e.type === 'eat-fish') props.consumeFish();
+      if (e.type === 'bat-yarn') {
+        props.batYarn(e.dir);
+        memory?.record('catch');
+      }
+      // 同步互动记忆统计
+      if (e.type === 'behavior') {
+        if (e.name === 'eat') memory?.record('feed');
+        else if (e.name === 'petted' || e.name === 'squish') memory?.record('pet');
+        else if (e.name === 'chase' || e.name === 'yarnPlay') memory?.record('play');
+        else if (e.name === 'dizzy') memory?.record('angered');
+      } else if (e.type === 'catch') {
+        memory?.record('catch');
+      } else if (e.type === 'grumpy') {
+        memory?.record('angered');
+      }
       for (const fn of brainWatchers) fn(e);
       if (!DEBUG) continue;
       // 用英文缩写：终端重定向到文件时中文容易乱码。E=精力 B=无聊 M=心情
@@ -251,29 +644,94 @@ function tick() {
       console.log(`[brain] ${e.type} ${what}${e.duration ? ` ${e.duration}s` : ''}  ${needs}`);
     }
   }
+  syncTickRate();
 }
 
 /** 大脑需要知道的外部情况。系统空闲时间每秒查一次就够了 */
-function brainEnv(now, area) {
+function brainEnv(now, area, readCursor = true, curPlatforms = [], cursorOverride = null) {
   if (now - idleCheckedAt > 1000) {
     idleCheckedAt = now;
     userIdleSec = powerMonitor.getSystemIdleTime();
   }
   // 自测往页面里注入的鼠标事件不算系统输入；不管真实的你离开多久，自测时都当你在电脑前
   const idle = SELF_TEST ? 0 : userIdleSec;
-  return { area, userIdleSec: idle, hour: new Date().getHours(), locked: locked && !SELF_TEST, cursor: fakeCursor ? fakeCursor() : screen.getCursorScreenPoint() };
+  let cursor = null;
+  if (readCursor) cursor = cursorOverride ?? (fakeCursor ? fakeCursor() : screen.getCursorScreenPoint());
+  return {
+    area,
+    platforms: curPlatforms,
+    prop: props.prop,
+    userIdleSec: idle,
+    hour: new Date().getHours(),
+    locked: locked && !SELF_TEST,
+    cursor,
+  };
+}
+
+/** 即将执行的下一个动作对应的动画名，供渲染端提前预热缓存 */
+function nextClipHint() {
+  if (!brain) return null;
+  const upcoming = brain.planned?.name ?? brain.queue[0];
+  if (!upcoming) return null;
+  const def = BEHAVIORS[upcoming];
+  if (!def) return null;
+  return def.clip ?? def.pose ?? (def.walk ? 'walk' : null);
+}
+
+/** 计算鼠标相对猫的视线引导方向（-1~1，量化到 0.1 档，远离或睡觉时为 0） */
+function cursorLook() {
+  if (!pet || !brain || brain.sleeping || brain.grumpy || pet.mode === 'dragged' || SELF_TEST || effectiveClickThrough()) {
+    return { lx: 0, ly: 0 };
+  }
+  const c = fakeCursor ? fakeCursor() : screen.getCursorScreenPoint();
+  if (!c) return { lx: 0, ly: 0 };
+  const dx = c.x - pet.x;
+  const dy = c.y - (pet.y - catHeight * 0.55);
+  if (Math.hypot(dx, dy) > 380) return { lx: 0, ly: 0 };
+  return {
+    lx: Math.round(clamp(dx / 220, -1, 1) * 10) / 10,
+    ly: Math.round(clamp(dy / 220, -1, 1) * 10) / 10,
+  };
 }
 
 function sendState(force = false) {
-  // speed：走路、跑步的速度，页面据此调整动画快慢，让脚踩在地上不打滑
-  const speed = pet.mode === 'walk' ? pet.walkSpeed : 0;
-  // grumpy：还在生气，页面据此时不时冒个 💢
-  const state = { pose: pet.pose, facing: pet.facing, seq: pet.actSeq, speed, grumpy: Boolean(brain?.grumpy) };
-  const key = `${state.pose}|${state.facing}|${state.seq}|${speed}|${state.grumpy}`;
+  if (!win || win.isDestroyed()) return;
+  // speed：走路、跑步的速度，原地转身停顿期间为 0，页面据此调整动画快慢
+  const speed = pet.mode === 'walk' && !pet.turning ? pet.walkSpeed : 0;
+  const next = nextClipHint();
+  const struggling = Boolean(brain?.struggling);
+  const { lx, ly } = cursorLook();
+  // grumpy：还在生气，页面据此时不时冒个 💢；lx/ly：鼠标在附近时的微倾视线方向
+  const state = {
+    pose: pet.pose,
+    facing: pet.facing,
+    seq: pet.actSeq,
+    speed,
+    grumpy: Boolean(brain?.grumpy),
+    struggling,
+    lx,
+    ly,
+    next,
+  };
+  const key = `${state.pose}|${state.facing}|${state.seq}|${speed}|${state.grumpy}|${struggling}|${lx}|${ly}|${next ?? ''}`;
   if (!force && key === lastStateKey) return;
   lastStateKey = key;
   win.webContents.send('pet:state', state);
   if (DEBUG) console.log(`[pet] ${pet.mode} pose=${state.pose} facing=${state.facing} x=${Math.round(pet.x)} y=${Math.round(pet.y)}`);
+}
+
+function sendConfig() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('pet:config', {
+    catHeight,
+    opacity: effectiveOpacity(),
+    clickThrough: effectiveClickThrough(),
+  });
+}
+
+function sendActive(active) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('pet:active', Boolean(active));
 }
 
 // ---------- 拖动与扔出 ----------
@@ -281,17 +739,34 @@ function sendState(force = false) {
 // 所以不会抖，也不怕鼠标甩得太快跑出窗口。
 
 function dragStart() {
-  if (!pet || drag) return;
+  if (!pet || drag || effectiveClickThrough()) return;
   const c = screen.getCursorScreenPoint();
   drag = { offsetX: c.x - pet.x, offsetY: c.y - pet.y, samples: [] };
   pet.startDrag();
+  syncTickRate();
 }
 
 function followCursor(now) {
   const c = screen.getCursorScreenPoint();
-  const b = screen.getDisplayNearestPoint(c).bounds;
-  const x = clamp(c.x - drag.offsetX, b.x, b.x + b.width);
-  const y = clamp(c.y - drag.offsetY, b.y + 60, b.y + b.height + 40);
+  let loX;
+  let hiX;
+  let loY;
+  let hiY;
+  if (effectiveMultiMonitor()) {
+    const u = unionBounds(screen.getAllDisplays());
+    loX = u.left;
+    hiX = u.right;
+    loY = u.top + 60;
+    hiY = u.bottom + 40;
+  } else {
+    const b = screen.getDisplayNearestPoint(c).bounds;
+    loX = b.x;
+    hiX = b.x + b.width;
+    loY = b.y + 60;
+    hiY = b.y + b.height + 40;
+  }
+  const x = clamp(c.x - drag.offsetX, loX, hiX);
+  const y = clamp(c.y - drag.offsetY, loY, hiY);
   pet.dragTo(x, y);
   drag.samples.push({ t: now, x: c.x, y: c.y });
   while (drag.samples.length > 2 && now - drag.samples[0].t > THROW_WINDOW_MS) drag.samples.shift();
@@ -315,40 +790,174 @@ function dragEnd() {
   pet.endDrag(vx, vy);
 }
 
+// ---------- 道具触发 ----------
+
+function triggerThrowFish() {
+  if (!brain || !pet) return;
+  if (!brain.command('throw-fish')) return;
+  const area = areaFor(pet.x, pet.y);
+  // 往离猫较宽敞的一侧抛出一块香脆小鱼干
+  const spaceLeft = pet.x - area.left;
+  const spaceRight = area.right - pet.x;
+  const dir = spaceRight >= spaceLeft ? 1 : -1;
+  const dist = Math.min(340, Math.max(180, (dir > 0 ? spaceRight : spaceLeft) * 0.55));
+  const dropX = clamp(pet.x + dir * dist, area.left + 80, area.right - 80);
+  props.spawnFish(dropX, area.bottom - 240, dir * 55, -160);
+  ensurePropWindow();
+  syncTickRate();
+}
+
+function triggerYarnBall() {
+  if (!brain || !pet) return;
+  if (!brain.command('yarn')) return;
+  const area = areaFor(pet.x, pet.y);
+  const dir = area.right - pet.x >= pet.x - area.left ? 1 : -1;
+  const spawnX = clamp(pet.x + dir * 130, area.left + 60, area.right - 60);
+  props.spawnYarn(spawnX, area.bottom - 180, dir * 280, -220, 20);
+  ensurePropWindow();
+  syncTickRate();
+}
+
+function triggerFeatherWand() {
+  if (!brain || !pet) return;
+  if (!brain.command('play')) return;
+  const cursor = fakeCursor ? fakeCursor() : screen.getCursorScreenPoint();
+  props.spawnWand(cursor, 15);
+  ensurePropWindow();
+  syncTickRate();
+}
+
 // ---------- 菜单与托盘 ----------
 
 function callBack() {
-  // 叫回来：从主显示器右侧上方掉下来
-  if (!win) return;
+  // 叫回来：如果窗口因连续崩溃停掉了，顺便清零计数重新建出来；再从主屏右侧上方掉下来
   hiddenByUser = false;
   fullscreenOverride = fullscreenNow;
-  applyVisibility();
+  if (!win || win.isDestroyed()) {
+    clearTimeout(recoverTimer);
+    recoverTimer = null;
+    crashGuard.reset();
+    createWindow();
+    refreshTray();
+  } else {
+    applyVisibility();
+  }
   if (drag) return;
   const wa = screen.getPrimaryDisplay().workArea;
   pet.teleport(homeX(wa), dropY(wa));
+  syncTickRate();
+}
+
+function applyScale(scale) {
+  settings.set('scale', scale);
+  const eff = effectiveScale();
+  catHeight = catHeightFor(eff);
+  winSize = windowSize(CLIPS, catHeight);
+  pet.setScale(eff);
+  const area = areaFor(pet.x, pet.y);
+  if (!area.openLeft && pet.x < area.left + pet.edgeMargin) pet.x = area.left + pet.edgeMargin;
+  if (!area.openRight && pet.x > area.right - pet.edgeMargin) pet.x = area.right - pet.edgeMargin;
+  syncWindowBounds(true);
+  sendConfig();
+  refreshTray();
+}
+
+function applyOpacity(opacity) {
+  settings.set('opacity', opacity);
+  sendConfig();
+  refreshTray();
+}
+
+function applyClickThrough(on) {
+  settings.set('clickThrough', on);
+  if (effectiveClickThrough() && drag) dragEnd();
+  applyMouseIgnore();
+  sendConfig();
+  refreshTray();
+}
+
+function profileMenu() {
+  if (!memory) return null;
+  const info = memory.summary(brain?.needs);
+  const e = Math.round(info.needs?.energy ?? 0);
+  const m = Math.round(info.needs?.mood ?? 0);
+  return {
+    label: `哈基米小档案（${info.personality.label}）`,
+    submenu: [
+      { label: `相伴第 ${info.days} 天 · 亲密度 ${info.stars} (${info.affection})`, enabled: false },
+      { label: `当前状态：精力 ${e} · 心情 ${m}`, enabled: false },
+      { type: 'separator' },
+      { label: `摸头 ${info.stats.pets} 次 · 投喂 ${info.stats.feeds} 次 · 逗玩 ${info.stats.plays} 次`, enabled: false },
+      { label: `扑中/拍球 ${info.stats.catches} 次 · 爬窗口 ${info.stats.perches} 次`, enabled: false },
+      { type: 'separator' },
+      {
+        label: '清空互动档案',
+        click: () => {
+          memory.reset();
+          refreshTray();
+        },
+      },
+    ],
+  };
 }
 
 function petMenu() {
   const cmd = (name) => () => brain && brain.command(name);
   const sleeping = brain ? brain.sleeping : false;
-  return Menu.buildFromTemplate([
+  const profile = profileMenu();
+  const items = [
     { label: '喂小鱼干', click: cmd('feed') },
-    { label: '逗猫棒（追鼠标 15 秒）', click: cmd('play') },
+    { label: '扔小鱼干（跑去捡着吃）', click: triggerThrowFish },
+    { label: '抛蓝毛线球（玩 20 秒）', click: triggerYarnBall },
+    { label: '羽毛逗猫棒（追鼠标 15 秒）', click: triggerFeatherWand },
     sleeping ? { label: '叫醒它', click: cmd('wake') } : { label: '让它睡觉', click: cmd('sleep') },
     { type: 'separator' },
+  ];
+  if (profile) items.push(profile);
+  items.push(
     settingsMenu(),
     { label: '藏起来', click: () => setHiddenByUser(true) },
     { type: 'separator' },
-    { label: '退出哈基米', click: () => app.quit() },
-  ]);
+    { label: '退出哈基米', click: () => app.quit() }
+  );
+  return Menu.buildFromTemplate(items);
 }
 
-/** “设置”子菜单：声音、开机自启、全屏时躲起来。改了马上生效并记住 */
+/** “设置”子菜单：声音、大小、透明度、窗口顶边停靠、多屏漫游、鼠标穿透、开机自启、全屏时躲起来 */
 function settingsMenu() {
   return {
     label: '设置',
     submenu: [
       soundMenu(),
+      scaleMenu(),
+      opacityMenu(),
+      { type: 'separator' },
+      {
+        label: '可以跳到程序窗口顶边上',
+        type: 'checkbox',
+        checked: settings.get('perchOnWindows'),
+        click: (item) => {
+          settings.set('perchOnWindows', item.checked);
+          if (!item.checked && pet?.perched) pet.leavePerch();
+          lastPlatformScanAt = 0;
+          refreshTray();
+        },
+      },
+      {
+        label: '多显示器自由漫游',
+        type: 'checkbox',
+        checked: settings.get('multiMonitor'),
+        click: (item) => {
+          settings.set('multiMonitor', item.checked);
+          refreshTray();
+        },
+      },
+      {
+        label: '鼠标穿透（不响应点击，从托盘恢复）',
+        type: 'checkbox',
+        checked: settings.get('clickThrough'),
+        click: (item) => applyClickThrough(item.checked),
+      },
       { type: 'separator' },
       {
         label: '开机时自动启动',
@@ -388,36 +997,80 @@ function soundMenu() {
   return { label: '声音', submenu: [item('正常', 'normal'), item('小声', 'quiet'), item('关', 'off')] };
 }
 
+/** “大小”子菜单：75% / 100% / 125% / 150% */
+function scaleMenu() {
+  const item = (label, value) => ({
+    label,
+    type: 'radio',
+    checked: settings.get('scale') === value,
+    click: () => applyScale(value),
+  });
+  return {
+    label: '大小',
+    submenu: [item('小（75%）', 0.75), item('标准（100%）', 1), item('大（125%）', 1.25), item('特大（150%）', 1.5)],
+  };
+}
+
+/** “透明度”子菜单：100% / 80% / 50% */
+function opacityMenu() {
+  const item = (label, value) => ({
+    label,
+    type: 'radio',
+    checked: settings.get('opacity') === value,
+    click: () => applyOpacity(value),
+  });
+  return {
+    label: '透明度',
+    submenu: [item('清晰（100%）', 1), item('柔和（80%）', 0.8), item('半透明（50%）', 0.5)],
+  };
+}
+
 function createTray() {
   const icon = nativeImage.createFromPath(path.join(ROOT, 'assets', 'icons', 'tray.png'));
   tray = new Tray(icon);
-  tray.setToolTip('哈基米');
   refreshTray();
   tray.on('click', toggleVisible);
 }
 
 function refreshTray() {
   if (!tray) return;
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: '显示 / 藏起来', click: toggleVisible },
-      { label: '叫它回来', click: callBack },
-      settingsMenu(),
-      { type: 'separator' },
-      { label: '退出哈基米', click: () => app.quit() },
-    ])
-  );
+  let tip = '哈基米';
+  if (crashGuard.halted) tip = '哈基米（画面异常，点“叫它回来”可重启）';
+  else if (settings && effectiveClickThrough()) tip = '哈基米（鼠标穿透中）';
+  tray.setToolTip(tip);
+  const items = [
+    { label: '显示 / 藏起来', click: toggleVisible },
+    { label: '叫它回来', click: callBack },
+    {
+      label: '鼠标穿透（专注模式）',
+      type: 'checkbox',
+      checked: settings.get('clickThrough'),
+      click: (item) => applyClickThrough(item.checked),
+    },
+    { type: 'separator' },
+    { label: '扔小鱼干', click: triggerThrowFish },
+    { label: '抛蓝毛线球', click: triggerYarnBall },
+    { label: '羽毛逗猫棒', click: triggerFeatherWand },
+    { type: 'separator' },
+  ];
+  const profile = profileMenu();
+  if (profile) items.push(profile);
+  items.push(settingsMenu(), { type: 'separator' }, { label: '退出哈基米', click: () => app.quit() });
+  tray.setContextMenu(Menu.buildFromTemplate(items));
 }
 
 /** 页面的音量：菜单里选的那档；藏起来、自测、截图时为 0 */
 function sendVolume() {
-  if (!win) return;
+  if (!win || win.isDestroyed()) return;
   const volume = SILENT || !win.isVisible() ? 0 : SOUND_LEVELS[settings.get('sound')];
   win.webContents.send('pet:volume', { volume, log: SELF_TEST || DEBUG });
 }
 
 function toggleVisible() {
-  if (!win) return;
+  if (!win || win.isDestroyed()) {
+    callBack();
+    return;
+  }
   if (win.isVisible()) setHiddenByUser(true);
   else {
     fullscreenOverride = fullscreenNow; // 全屏时你特意叫它出来，就别再自动躲了
@@ -431,7 +1084,7 @@ function setHiddenByUser(hidden) {
 }
 
 function applyVisibility() {
-  if (!win || !windowReady) return;
+  if (!win || win.isDestroyed() || !windowReady) return;
   const autoHide = fullscreenNow && !fullscreenOverride && (SELF_TEST || settings.get('hideInFullscreen'));
   const hide = hiddenByUser || autoHide;
   if (hide === !win.isVisible()) return;
@@ -442,15 +1095,20 @@ function applyVisibility() {
 
 // ---------- 全屏时躲起来 ----------
 
-/** 每秒看一次：猫所在的屏幕上有没有程序全屏（独占全屏的游戏、演示模式不分屏幕） */
+/** 每秒看一次：猫所在的屏幕上有没有程序全屏（支持副屏失焦全屏检测） */
 function checkFullscreen() {
-  if (!win || drag) return;
+  if (!win || win.isDestroyed() || drag) return;
+  const catDisplay = displayFor(pet.x, pet.y).id;
   // 自测时只看自测自己开的全屏窗口：你正在用的程序（比如全屏看图）不算，免得干扰别的检查
   const none = { fullscreen: false, displayId: null, reason: 'none' };
   let r;
-  if (!SELF_TEST) r = detectFullscreen(screen, [windowHandle(win)]);
-  else r = fullscreenProbe ? detectFullscreen(screen, [], fullscreenProbe) : none;
-  const catDisplay = screen.getDisplayNearestPoint({ x: Math.round(pet.x), y: Math.round(pet.y - 60) }).id;
+  if (!SELF_TEST) {
+    const own = ownHandles();
+    const wins = visibleWindows.length ? visibleWindows : listVisibleWindows(screen, own);
+    r = detectFullscreen(screen, own, null, { displayId: catDisplay, windows: wins });
+  } else {
+    r = fullscreenProbe ? detectFullscreen(screen, [], fullscreenProbe) : none;
+  }
   const now = r.fullscreen && (r.displayId === null || r.displayId === catDisplay);
   if (now === fullscreenNow) return;
   fullscreenNow = now;
@@ -484,18 +1142,22 @@ function setAutostart(on) {
 
 function registerIpc() {
   ipcMain.on('pet:set-ignore-mouse', (_e, ignore) => {
-    // 自测时窗口一直保持点击穿透：注入的鼠标事件照样送到页面，而你真实的鼠标不在猫身上，
-    // 关掉穿透的话系统会马上告诉页面“鼠标离开了”，把正在识别的摸头动作清掉
-    if (!win || SELF_TEST) return;
+    if (!win || win.isDestroyed() || SELF_TEST || effectiveClickThrough()) return;
     if (ignore) win.setIgnoreMouseEvents(true, { forward: true });
     else win.setIgnoreMouseEvents(false);
   });
   ipcMain.on('pet:drag-start', dragStart);
   ipcMain.on('pet:drag-end', dragEnd);
-  ipcMain.on('pet:click', () => brain && brain.onClick());
+  ipcMain.on('pet:click', () => {
+    memory?.record('click');
+    brain && brain.onClick();
+  });
   ipcMain.on('pet:stroke', () => brain && brain.onStroke());
+  ipcMain.on('pet:squish-start', () => brain && brain.onSquishStart());
+  ipcMain.on('pet:squish-end', () => brain && brain.onSquishEnd());
+  ipcMain.on('pet:wheel', () => brain && brain.onWheel());
   ipcMain.on('pet:context-menu', () => {
-    if (win) petMenu().popup({ window: win });
+    if (win && !win.isDestroyed() && !effectiveClickThrough()) petMenu().popup({ window: win });
   });
   ipcMain.on('pet:ready', onRendererReady);
 }
@@ -503,8 +1165,10 @@ function registerIpc() {
 let selfTestStarted = false;
 
 function onRendererReady() {
+  sendConfig();
   sendState(true); // 页面刚加载好（或重新加载），补发当前状态
   sendVolume();
+  sendActive(win && !win.isDestroyed() ? win.isVisible() : false);
   startTicking();
   if (SELF_TEST && !selfTestStarted) {
     selfTestStarted = true;
@@ -536,7 +1200,7 @@ function onRendererReady() {
     setTimeout(() => win.webContents.send('pet:fx', { type: args['snapshot-fx'] }), 300);
   }
   setTimeout(async () => {
-    const wa = screen.getDisplayNearestPoint({ x: pet.x, y: pet.y - 60 });
+    const wa = displayFor(pet.x, pet.y);
     console.log('[snapshot] window bounds', JSON.stringify(win.getBounds()));
     console.log('[snapshot] work area   ', JSON.stringify(wa.workArea), 'scale', wa.scaleFactor);
     console.log('[snapshot] pet', JSON.stringify({ x: pet.x, y: pet.y, mode: pet.mode }));
@@ -547,7 +1211,10 @@ function onRendererReady() {
   }, Number(args['snapshot-delay'] || 800));
 }
 
-app.on('window-all-closed', () => app.quit());
+// 托盘常驻程序：只有主动退出、自测或截图模式结束时，所有窗口关闭才退出（崩溃自动恢复期间不退出）
+app.on('window-all-closed', () => {
+  if (quitting || SELF_TEST || SNAPSHOT_PATH) app.quit();
+});
 
 // ---------- 小工具 ----------
 

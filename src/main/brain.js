@@ -27,7 +27,8 @@
 //
 // 不依赖 Electron，方便单独测试。
 
-const { RUN_SPEED, EDGE_MARGIN } = require('./pet');
+const { GRAVITY, RUN_SPEED, EDGE_MARGIN } = require('./pet');
+const { findJumpPlatform } = require('./windows');
 
 const AWAY_AFTER = 180; // 用户多少秒没碰键鼠算离开
 
@@ -45,8 +46,21 @@ const CHASE_NEAR_Y = 380; // 鼠标离地面这么高以内才会注意到
 const CHASE_QUIET_END = 1.8; // 鼠标停下这么久，追逐结束
 const CHASE_FAR_END = 900; // 鼠标跑这么远，追逐结束
 const POUNCE_HEIGHT = 260; // 鼠标离地面这么高以内才扑
+const CATCH_RADIUS = 75; // 扑出去在空中离鼠标这么近算扑中了
 const PLAY_TIME = 15; // 菜单“逗猫棒”的追逐时长
 const DIZZY_SPEED = 2300; // 落地速度（DIP/秒）超过这个就摔晕了
+
+const CURIOUS_MIN_X = 40; // 鼠标靠近到这个水平区间会引起好奇歪头盯看
+const CURIOUS_MAX_X = 260;
+const CURIOUS_MAX_Y = 260;
+const CURIOUS_DWELL = 0.4; // 在好奇区有轻缓活动并停留这么久触发好奇
+const PAW_MAX_X = 135; // 好奇盯看时鼠标凑到这么近轻晃就会伸爪轻拍
+const PAW_MAX_Y = 190;
+const FLINCH_APPROACH = 1100; // 鼠标直冲猫脸的逼近速度（DIP/秒）超过这个会吓得往后一缩
+const DRAG_PROTEST_TIME = 3.5; // 拎在空中超过这么久不放手会抗议挣扎
+const DRAG_DIZZY_SHAKE = 2400; // 拎着短时间内剧烈狂晃这么长路程落地也会晕
+const NUZZLE_AFTER = 3.2; // 连续摸头超过这么久，停手后会意犹未尽地蹭蹭撒娇
+const WHEEL_PAW_TICKS = 6; // 0.6 秒内快速猛滚滚轮这么多次会痒得伸爪轻拍
 
 // fx / sound：开始时放的特效和声音（声音的名字见 assets/sounds/sounds.json）
 // loopFit：有循环动画时，时长取整圈；windup：起跳前蹲多久（秒）
@@ -60,8 +74,13 @@ const BEHAVIORS = {
   drowsy: { pose: 'drowsy', duration: [3, 5], loopFit: true }, // 犯困点头
   yawn: { pose: 'yawn', duration: [2.6, 2.6], cooldown: 30, sound: 'yawn' },
   sleep: { pose: 'sleep', duration: [40, 40] }, // 至少睡这么久，之后精力满了才自然醒
+  groom: { pose: 'groom', duration: [2.8, 4.5], loopFit: true, cooldown: 55, needs: { mood: 2 } }, // 舔毛洗脸
   // 对人的反应
   happy: { pose: 'happy', duration: [1.6, 1.6], fx: 'hearts', sound: 'meow', needs: { mood: 4 } },
+  curious: { pose: 'curious', duration: [2.4, 3.8], fx: 'curious', loopFit: true, cooldown: 10, needs: { boredom: -6 } }, // 好奇歪头盯鼠标
+  paw: { pose: 'paw', duration: [1.1, 1.1], fx: 'paw', sound: 'trill', cooldown: 4, needs: { mood: 3, boredom: -8 } }, // 伸爪轻拍鼠标
+  nuzzle: { pose: 'nuzzle', duration: [1.8, 1.8], fx: 'hearts', sound: 'trill', needs: { mood: 6 } }, // 久摸后撒娇蹭蹭
+  squish: { pose: 'squish', duration: [0.6, 0.6], needs: { mood: 2 } }, // 长按揉脸/捏团子
   surprised: { pose: 'surprised', duration: [1.1, 1.1], fx: 'shock', sound: 'yelp', needs: { mood: -5 } },
   angry: { pose: 'angry', duration: [1.8, 1.8], fx: 'anger', sound: 'hiss', needs: { mood: -25 } },
   sulk: { walk: 'away', duration: [2.5, 4] }, // 气呼呼地走开
@@ -72,6 +91,11 @@ const BEHAVIORS = {
   eat: { pose: 'eat', duration: [2.4, 2.4], fx: 'fish', sound: 'nom', loopFit: true, needs: { energy: 15, mood: 15, boredom: -10 } },
   hop: { hop: true, windup: 0.16, duration: [0.36, 0.36], sound: 'trill' }, // 先蹲一下再跳
   chase: { chase: true, duration: [12, 12], allowAir: true },
+  // 实体道具与爬窗口（v0.3）
+  fetch: { fetch: true, duration: [16, 16], allowAir: true }, // 奔跑去捡扔在桌面的小鱼干
+  yarnPlay: { yarnPlay: true, duration: [22, 22], allowAir: true }, // 追着蓝毛线球拍飞弹墙玩耍
+  perchJump: { perchJump: true, windup: 0.2, duration: [0.45, 0.45], sound: 'trill', cooldown: 35 }, // 瞄准跳上程序窗口顶边
+  hopDown: { hopDown: true, windup: 0.16, duration: [0.35, 0.35], sound: 'trill', cooldown: 20 }, // 从窗口跳回任务栏
   // 过渡动作（有动画时才做，见 transitionBefore）
   sitdown: { pose: 'sitdown', duration: [1.2, 1.2] }, // 侧身站着 → 转过来正面坐下
   standup: { pose: 'standup', clip: 'sitdown', facing: 'next', duration: [1.2, 1.2] }, // 倒着播：站起来转过身去
@@ -82,17 +106,19 @@ const BEHAVIORS = {
 // 每个姿势看上去的样子，用来判断换动作时要不要过渡
 const STANCE = {
   walk: 'side', run: 'side', look: 'side', stretch: 'side', crouch: 'side', standup: 'side',
-  sit: 'front', drowsy: 'front', yawn: 'front', happy: 'front', surprised: 'front', angry: 'front',
+  sit: 'front', drowsy: 'front', yawn: 'front', groom: 'front', happy: 'front', curious: 'front',
+  paw: 'front', nuzzle: 'front', squish: 'front', surprised: 'front', angry: 'front',
   petted: 'front', eat: 'front', dizzy: 'front', sitdown: 'front', getup: 'front',
   sleep: 'lying', liedown: 'lying',
   pout: 'back', refuse: 'back',
 };
 const TRANSITIONS = { 'side>front': 'sitdown', 'front>side': 'standup', 'front>lying': 'liedown', 'lying>front': 'getup', 'lying>side': 'getup' };
-const CALM = ['sit', 'look', 'walk', 'stretch', 'drowsy', 'yawn', 'sleep']; // 自己做的事，换的时候可以先过渡
+const CALM = ['sit', 'look', 'walk', 'stretch', 'drowsy', 'yawn', 'sleep', 'groom']; // 自己做的事，换的时候可以先过渡
 
 const SLEEP_CHAIN = ['drowsy', 'yawn', 'sleep'];
 const SLEEPING_IN = [...SLEEP_CHAIN, 'liedown']; // 正在去睡的路上
-const DISTRACTIBLE = ['sit', 'look', 'walk', 'stretch', 'yawn']; // 这些行为中途可以被鼠标吸引去追
+const DISTRACTIBLE = ['sit', 'look', 'walk', 'stretch', 'yawn', 'groom', 'curious']; // 这些行为中途可以被鼠标吸引去追
+const CURIOUS_FROM = ['sit', 'look', 'walk', 'groom']; // 这些悠闲行为中途可以被靠近的鼠标吸引好奇盯看或惊吓
 
 // 需求值每秒的变化量，按猫当前的状态分类
 const RATES = {
@@ -112,9 +138,10 @@ class Brain {
    * 一次性动作（打哈欠、伸懒腰……）按动画的实际长度来，免得播到一半被切走。
    * loops：循环动画一圈多长（秒），按姿势名。标了 loopFit 的行为时长取整圈。
    */
-  constructor({ rng = Math.random, energy, boredom = 30, mood = 60, durations = {}, loops = {} } = {}) {
+  constructor({ rng = Math.random, energy, boredom = 30, mood = 60, durations = {}, loops = {}, getPersonality = null } = {}) {
     this.rng = rng;
     this.loops = loops;
+    this.getPersonality = getPersonality;
     this.durations = {};
     for (const [name, d] of Object.entries(durations)) {
       if (BEHAVIORS[name]) this.durations[name] = Array.isArray(d) ? d : [d, d];
@@ -141,11 +168,27 @@ class Brain {
     this.grumpyUntil = 0;
     this.lastStroke = -Infinity;
     this.strokeStart = null;
+    this.pettedDuration = 0;
     this.lastDreamHeart = -Infinity;
     this.lastFed = -Infinity;
     this.playUntil = 0; // 逗猫棒时间
     this.chase = null; // 追鼠标的内部状态
     this.trail = []; // 最近 1.5 秒的鼠标位置 { t, x, y }
+    this.curiousHover = 0; // 鼠标在好奇区温和停留了多久
+    this.squishing = false; // 正在被长按揉脸
+    this.lastSquishHeart = -Infinity;
+    this.recentWheels = []; // 最近 0.6 秒的滚轮时间戳
+    this.dragTime = 0; // 当前被拎在空中的累计时长
+    this.dragShake = 0; // 当前被拎着晃动的累计路程
+    this.dragLastPos = null;
+    this.dragProtested = false;
+    this.dragDizzyPending = false;
+    this.jumpTarget = null; // 准备起跳上去的窗口平台信息 { vx, vy, platform }
+    this.yarnState = null; // 玩毛线球的内部状态 { batPause }
+  }
+
+  get traits() {
+    return this.getPersonality?.() ?? { clingy: 0, playful: 0, tsundere: 0 };
   }
 
   get grumpy() {
@@ -154,6 +197,10 @@ class Brain {
 
   get sleeping() {
     return this.current?.name === 'sleep';
+  }
+
+  get struggling() {
+    return this.dragProtested;
   }
 
   // ---------- 外部输入 ----------
@@ -169,35 +216,100 @@ class Brain {
     this.lastStroke = this.clock;
   }
 
-  /** 落地了（speed：落地速度）。被用力甩下来就摔晕，等落地缓冲完再晕 */
-  onLand(speed) {
-    if (speed >= DIZZY_SPEED) this.react('dizzy');
+  /** 长按猫不动：揉脸/捏团子开始 */
+  onSquishStart() {
+    this.squishing = true;
+    this.pendingClick = null;
+    if (this.sleeping) {
+      this.emit({ type: 'fx', fx: 'heart' });
+      return;
+    }
+    if (!this.grumpy) {
+      this.react('squish');
+      this.emit({ type: 'fx', fx: 'heart' });
+      this.lastSquishHeart = this.clock;
+    }
   }
 
-  /** 右键菜单：feed 喂小鱼干 / play 逗猫棒 / sleep 去睡 / wake 叫醒 */
+  /** 松开长按揉脸：Q 弹回弹并开心叫一声 */
+  onSquishEnd() {
+    if (!this.squishing) return;
+    this.squishing = false;
+    if (this.current?.name === 'squish') this.react('happy');
+  }
+
+  /** 鼠标在猫身上滚轮：轻滚当作顺毛撸猫，快滚多次会痒得伸爪轻拍 */
+  onWheel() {
+    const t = this.clock;
+    this.recentWheels = this.recentWheels.filter((w) => t - w < 0.6);
+    this.recentWheels.push(t);
+    this.onStroke();
+    if (!this.sleeping && !this.grumpy && this.recentWheels.length >= WHEEL_PAW_TICKS && (this.cooldowns.paw ?? 0) <= 0) {
+      this.recentWheels = [];
+      this.react('paw');
+    }
+  }
+
+  /** 落地了（speed：落地速度）。被用力甩下来或拎在空中剧烈狂晃就摔晕，等落地缓冲完再晕 */
+  onLand(speed) {
+    if (speed >= DIZZY_SPEED || this.dragDizzyPending) {
+      this.dragDizzyPending = false;
+      this.react('dizzy');
+    }
+  }
+
+  /** 右键菜单：feed 喂小鱼干 / throw-fish 扔小鱼干 / yarn 抛毛线球 / play 逗猫棒 / sleep 去睡 / wake 叫醒 */
   command(name) {
     switch (name) {
       case 'feed':
-        if (this.clock - this.lastFed < FEED_COOLDOWN) this.react('refuse');
-        else {
-          this.lastFed = this.clock;
-          this.react('eat');
+        if (this.clock - this.lastFed < FEED_COOLDOWN) {
+          this.react('refuse');
+          return false;
         }
-        break;
+        this.lastFed = this.clock;
+        this.react('eat');
+        return true;
+      case 'throw-fish':
+        if (this.clock - this.lastFed < FEED_COOLDOWN) {
+          this.react('refuse');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'fetch', this.sleeping ? ['fetch'] : []);
+        return true;
+      case 'yarn':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'yarnPlay', this.sleeping ? ['yarnPlay'] : []);
+        return true;
       case 'play':
         if (this.needs.energy < 15) {
           this.react('yawn'); // 太困了，玩不动
-        } else {
-          this.playUntil = this.clock + PLAY_TIME;
-          this.react(this.sleeping ? 'stretch' : 'chase', this.sleeping ? ['chase'] : []);
+          return false;
         }
-        break;
+        this.playUntil = this.clock + PLAY_TIME;
+        this.react(this.sleeping ? 'stretch' : 'chase', this.sleeping ? ['chase'] : []);
+        return true;
       case 'sleep':
         if (!this.sleeping) this.react(SLEEP_CHAIN[0], SLEEP_CHAIN.slice(1));
-        break;
+        return true;
       case 'wake':
         if (this.sleeping) this.react('stretch');
-        break;
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** 启动问候（每日首见或久别重逢） */
+  greet(kind) {
+    if (kind === 'miss') {
+      this.emit({ type: 'sound', name: 'trill' });
+      this.react('nuzzle');
+    } else if (kind === 'daily') {
+      this.emit({ type: 'sound', name: 'trill' });
+      this.emit({ type: 'fx', fx: 'hearts' });
     }
   }
 
@@ -225,8 +337,12 @@ class Brain {
     for (const k of Object.keys(this.cooldowns)) this.cooldowns[k] -= dt;
     this.tickClicks(now);
     this.tickStroking(dt, now, pet);
+    this.tickSquish(dt, now);
+    this.tickDragging(dt, pet);
 
     if (pet.busy) {
+      // 追鼠标扑出去在空中时，检测有没有扑中鼠标
+      if (pet.mode === 'air' && this.current?.name === 'chase') this.checkChaseCatch(pet, env);
       // 被拎起：当前行为作废。在空中、刚落地：除了追鼠标（扑出去也算在追），其余作废，落地后重新决定
       const keep = pet.mode !== 'dragged' && this.current && BEHAVIORS[this.current.name].allowAir;
       if (this.current && !keep) {
@@ -234,8 +350,12 @@ class Brain {
         this.current = null;
         this.queue = [];
         this.chase = null;
+        this.yarnState = null;
       }
-      if (pet.mode === 'dragged') this.reaction = null;
+      if (pet.mode === 'dragged') {
+        this.reaction = null;
+        this.squishing = false;
+      }
       return;
     }
 
@@ -245,21 +365,56 @@ class Brain {
       if (this.current) this.remember(this.current.name);
       this.current = null;
       this.chase = null;
+      this.yarnState = null;
       this.queue = [name, ...follow];
     } else if (this.current) {
+      if (CURIOUS_FROM.includes(this.current.name) && this.wantsFlinch(now, pet, env)) {
+        this.cooldowns.flinch = 12;
+        this.remember(this.current.name);
+        this.queue = [];
+        const away = env.cursor && env.cursor.x >= pet.x ? -1 : 1;
+        this.begin('surprised', pet, env);
+        // 没顶在墙边就顺势往后小蹦半步
+        const margin = pet.edgeMargin ?? EDGE_MARGIN;
+        if (!pet.perched && ((away < 0 && pet.x > env.area.left + margin + 50) || (away > 0 && pet.x < env.area.right - margin - 50))) {
+          pet.jump(away * 140, -260);
+        }
+        return;
+      }
       if (DISTRACTIBLE.includes(this.current.name) && this.wantsChase(now, pet, env)) {
         this.remember(this.current.name);
         this.queue = [];
         this.begin('chase', pet, env);
         return;
       }
+      if (this.current.name === 'curious' && this.wantsPaw(now, pet, env)) {
+        this.remember(this.current.name);
+        this.queue = [];
+        const toward = env.cursor && env.cursor.x !== pet.x ? Math.sign(env.cursor.x - pet.x) : pet.facing;
+        pet.facing = toward;
+        this.begin('paw', pet, env);
+        return;
+      }
+      if (CURIOUS_FROM.includes(this.current.name) && this.wantsCurious(dt, now, pet, env)) {
+        this.remember(this.current.name);
+        this.queue = [];
+        const toward = env.cursor && env.cursor.x !== pet.x ? Math.sign(env.cursor.x - pet.x) : pet.facing;
+        pet.facing = toward;
+        this.begin('curious', pet, env);
+        return;
+      }
       this.current.elapsed += dt;
       if (this.current.name === 'chase') this.tickChase(dt, now, pet, env);
+      if (this.current.name === 'fetch') this.tickFetch(pet, env);
+      if (this.current.name === 'yarnPlay') this.tickYarnPlay(dt, pet, env);
+      if (this.current.name === 'curious' && env.cursor && Math.abs(env.cursor.x - pet.x) > 16) {
+        pet.facing = Math.sign(env.cursor.x - pet.x);
+      }
       if (this.current.windup !== undefined) this.tickWindup(pet);
       if (!this.isDone(this.current)) return;
       this.finish(this.current);
     }
-    const next = this.queue.length ? this.queue.shift() : this.choose();
+    const next = this.queue.length ? this.queue.shift() : this.choose(pet, env);
     this.begin(next, pet, env);
   }
 
@@ -267,7 +422,7 @@ class Brain {
 
   tickNeeds(dt, pet, env) {
     let kind = 'rest';
-    if (pet.mode === 'dragged' || pet.mode === 'air' || this.current?.name === 'chase') kind = 'excited';
+    if (pet.mode === 'dragged' || pet.mode === 'air' || this.current?.name === 'chase' || this.current?.name === 'yarnPlay') kind = 'excited';
     else if (pet.mode === 'walk') kind = 'walk';
     else if (pet.mode === 'idle' && pet.action === 'sleep') kind = 'sleep';
 
@@ -329,7 +484,7 @@ class Brain {
     if (this.recentClicks.length >= ANGRY_CLICKS) {
       this.recentClicks = [];
       this.pendingClick = null;
-      this.grumpyUntil = t + GRUMPY_TIME;
+      this.grumpyUntil = t + GRUMPY_TIME + Math.round(this.traits.tsundere * 6);
       this.react('angry', ['sulk', 'pout']);
       this.emit({ type: 'grumpy' });
       return;
@@ -358,6 +513,7 @@ class Brain {
     if (this.grumpy) {
       if (now - this.strokeStart >= CALM_DOWN) {
         this.grumpyUntil = 0;
+        if (this.traits.tsundere >= 0.4) this.needs.mood = clamp(this.needs.mood + 10, 0, 100);
         this.react('happy');
         this.emit({ type: 'calm' });
       }
@@ -373,8 +529,120 @@ class Brain {
     }
     if (name === 'petted') {
       this.current.elapsed = 0; // 还在摸，继续享受
-    } else if (name !== 'chase' && !this.reaction && !pet.busy) {
+      this.pettedDuration += dt;
+    } else if (name !== 'chase' && name !== 'squish' && !this.reaction && !pet.busy) {
+      this.pettedDuration = 0;
       this.react('petted');
+    }
+  }
+
+  tickSquish(dt, now) {
+    if (!this.squishing) return;
+    this.needs.mood = clamp(this.needs.mood + 5 * dt, 0, 100);
+    if (this.current?.name === 'squish') {
+      this.current.elapsed = 0;
+      if (now - this.lastSquishHeart > 0.65) {
+        this.lastSquishHeart = now;
+        this.emit({ type: 'fx', fx: 'heart' });
+      }
+    }
+  }
+
+  tickDragging(dt, pet) {
+    if (pet.mode === 'dragged') {
+      this.dragTime += dt;
+      if (this.dragLastPos) {
+        this.dragShake += Math.hypot(pet.x - this.dragLastPos.x, pet.y - this.dragLastPos.y);
+      }
+      this.dragLastPos = { x: pet.x, y: pet.y };
+      if (!this.dragProtested && this.dragTime >= DRAG_PROTEST_TIME) {
+        this.dragProtested = true;
+        this.needs.mood = clamp(this.needs.mood - 6, 0, 100);
+        this.emit({ type: 'sound', name: 'yelp' });
+        this.emit({ type: 'fx', fx: 'sweat' });
+        this.emit({ type: 'drag-protest' });
+      }
+      if (this.dragShake >= DRAG_DIZZY_SHAKE && this.dragTime <= 3.0) {
+        this.dragDizzyPending = true;
+      }
+      return;
+    }
+    if (this.dragTime > 0) {
+      this.dragTime = 0;
+      this.dragShake = 0;
+      this.dragLastPos = null;
+      this.dragProtested = false;
+    }
+    if (!pet.busy) this.dragDizzyPending = false;
+  }
+
+  // ---------- 鼠标靠近：惊吓 / 好奇 / 轻拍 ----------
+
+  wantsFlinch(now, pet, env) {
+    const c = env.cursor;
+    if (!c || this.grumpy || this.userAway || this.sleeping) return false;
+    if ((this.cooldowns.flinch ?? 0) > 0 || now - this.lastStroke < 1) return false;
+    const headY = pet.y - 75;
+    const dNow = Math.hypot(c.x - pet.x, c.y - headY);
+    if (dNow >= 75) return false;
+    for (let i = this.trail.length - 1; i >= 0; i--) {
+      const p = this.trail[i];
+      const span = now - p.t;
+      if (span < 0.08) continue;
+      if (span > 0.28) break;
+      const dOld = Math.hypot(p.x - pet.x, p.y - headY);
+      if (dOld > 220 && (dOld - dNow) / span > FLINCH_APPROACH) return true;
+    }
+    return false;
+  }
+
+  wantsCurious(dt, now, pet, env) {
+    const c = env.cursor;
+    if (!c || this.grumpy || this.userAway || this.sleeping || now < this.playUntil) {
+      this.curiousHover = 0;
+      return false;
+    }
+    if ((this.cooldowns.curious ?? 0) > 0 || now - this.lastStroke < 1.2 || this.needs.energy < 20) {
+      this.curiousHover = 0;
+      return false;
+    }
+    const dx = Math.abs(c.x - pet.x);
+    const height = env.area.bottom - c.y;
+    const path = this.cursorPath(now, 0.6);
+    const inZone = dx >= CURIOUS_MIN_X && dx <= CURIOUS_MAX_X && height >= -20 && height <= CURIOUS_MAX_Y;
+    if (inZone && path >= 12 && path < CHASE_TRIGGER * 0.85) {
+      this.curiousHover += dt;
+      if (this.curiousHover >= CURIOUS_DWELL) {
+        this.curiousHover = 0;
+        return true;
+      }
+    } else {
+      this.curiousHover = Math.max(0, this.curiousHover - dt * 2);
+    }
+    return false;
+  }
+
+  wantsPaw(now, pet, env) {
+    const c = env.cursor;
+    if (!c || this.grumpy || this.userAway || (this.cooldowns.paw ?? 0) > 0 || now - this.lastStroke < 1) return false;
+    const dx = Math.abs(c.x - pet.x);
+    const height = env.area.bottom - c.y;
+    if (dx > PAW_MAX_X || height < -10 || height > PAW_MAX_Y) return false;
+    const path = this.cursorPath(now, 0.5);
+    return path >= 45 && this.cursorPath(now, 0.6) < CHASE_TRIGGER;
+  }
+
+  checkChaseCatch(pet, env) {
+    const c = env.cursor;
+    if (!c || !this.chase || (this.chase.catchCooldown ?? 0) > 0) return;
+    const d = Math.hypot(c.x - pet.x, c.y - (pet.y - 70));
+    if (d < CATCH_RADIUS) {
+      this.chase.everCaught = true;
+      this.chase.catchCooldown = 1.2;
+      this.needs.mood = clamp(this.needs.mood + 5, 0, 100);
+      this.emit({ type: 'catch' });
+      this.emit({ type: 'fx', fx: 'paw' });
+      this.emit({ type: 'sound', name: 'trill' });
     }
   }
 
@@ -386,12 +654,13 @@ class Brain {
     while (this.trail.length > 2 && now - this.trail[0].t > 1.5) this.trail.shift();
   }
 
-  /** 最近 seconds 秒鼠标走过的路程 */
+  /** 最近 seconds 秒鼠标走过的路程（过滤单帧瞬移跳变，避免数位板/跨屏瞬移误触发追逐） */
   cursorPath(now, seconds) {
     let sum = 0;
     for (let i = 1; i < this.trail.length; i++) {
       if (this.trail[i].t < now - seconds) continue;
-      sum += Math.hypot(this.trail[i].x - this.trail[i - 1].x, this.trail[i].y - this.trail[i - 1].y);
+      const d = Math.hypot(this.trail[i].x - this.trail[i - 1].x, this.trail[i].y - this.trail[i - 1].y);
+      if (d < 500) sum += d;
     }
     return sum;
   }
@@ -416,10 +685,20 @@ class Brain {
     }
     const forced = now < this.playUntil;
     const a = env.area;
-    const tx = clamp(c.x, a.left + EDGE_MARGIN, a.right - EDGE_MARGIN); // 跑不到屏幕边缘外
+    // 如果猫正趴在窗口顶边上而鼠标在下面任务栏逗它，先轻盈跳下窗口再去追
+    if (pet.perched && c.y > pet.y + 40) {
+      const dir = Math.sign(c.x - pet.x) || pet.facing;
+      pet.jump(dir * 140, -240);
+      return;
+    }
+    const margin = pet.edgeMargin ?? EDGE_MARGIN;
+    const minX = a.openLeft ? -Infinity : a.left + margin;
+    const maxX = a.openRight ? Infinity : a.right - margin;
+    const tx = clamp(c.x, minX, maxX); // 跑不到外侧屏幕边缘外
     const dx = tx - pet.x;
     const height = a.bottom - c.y; // 鼠标离地面多高
     cs.pounceCooldown -= dt;
+    cs.catchCooldown = Math.max(0, (cs.catchCooldown ?? 0) - dt);
 
     // 不是逗猫棒时间的话：鼠标停下来或跑远了，就不追了
     cs.quiet = this.cursorPath(now, 0.5) < 25 ? cs.quiet + dt : 0;
@@ -457,12 +736,84 @@ class Brain {
     }
   }
 
-  /** 蹲够了就跳（双击）。跳起来以后身体在空中，这个行为就交还给物理了 */
+  /** 跑去捡扔在桌面的实体小鱼干 */
+  tickFetch(pet, env) {
+    const p = env.prop;
+    if (!p || p.type !== 'fish') {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    // 如果猫在窗口顶边而小鱼干在下方任务栏，先跳下来再去捡
+    if (pet.perched && p.y > pet.y + 30) {
+      const dir = Math.sign(p.x - pet.x) || pet.facing;
+      pet.jump(dir * 150, -220);
+      return;
+    }
+    const dx = p.x - pet.x;
+    const dy = Math.abs(p.y - pet.y);
+    const toward = Math.sign(dx) || pet.facing;
+    if (Math.abs(dx) < 52 && dy < 72) {
+      this.lastFed = this.clock;
+      this.emit({ type: 'eat-fish' });
+      this.current.elapsed = Infinity;
+      this.queue = ['eat'];
+      return;
+    }
+    pet.walk(toward, RUN_SPEED);
+  }
+
+  /** 追着蓝毛线球拍飞弹墙玩耍 */
+  tickYarnPlay(dt, pet, env) {
+    const p = env.prop;
+    if (!p || p.type !== 'yarn') {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    const ys = this.yarnState ?? (this.yarnState = { batPause: 0, everBatted: false });
+    if (ys.batPause > 0) {
+      ys.batPause -= dt;
+      return;
+    }
+    if (pet.perched && p.y > pet.y + 30) {
+      const dir = Math.sign(p.x - pet.x) || pet.facing;
+      pet.jump(dir * 160, -240);
+      return;
+    }
+    const dx = p.x - pet.x;
+    const dy = pet.y - p.y;
+    const toward = Math.sign(dx) || pet.facing;
+    if (Math.abs(dx) < 56 && dy >= -20 && dy < 110 && (p.batCooldown ?? 0) <= 0) {
+      // 追到毛线球跟前：一爪拍飞！如果球靠近边缘就往屏幕中间拍
+      let batDir = toward;
+      const a = env.area;
+      if (!a.openRight && p.x > a.right - 140) batDir = -1;
+      else if (!a.openLeft && p.x < a.left + 140) batDir = 1;
+      pet.act('paw', batDir);
+      ys.batPause = 0.42;
+      ys.everBatted = true;
+      this.needs.mood = clamp(this.needs.mood + 2, 0, 100);
+      this.emit({ type: 'bat-yarn', dir: batDir });
+      this.emit({ type: 'fx', fx: 'paw' });
+      this.emit({ type: 'sound', name: 'trill' });
+      return;
+    }
+    pet.walk(toward, RUN_SPEED);
+  }
+
+  /** 蹲够了就跳（双击、跳上窗口顶边、从窗口跳下）。跳起来以后身体在空中，交还给物理 */
   tickWindup(pet) {
     const cur = this.current;
     if (cur.elapsed < cur.windup) return;
     delete cur.windup;
-    pet.jump(0, -900);
+    if (cur.name === 'perchJump' && this.jumpTarget) {
+      const { vx, vy } = this.jumpTarget;
+      this.jumpTarget = null;
+      pet.jump(vx, vy);
+    } else if (cur.name === 'hopDown') {
+      pet.jump(pet.facing * 110, -260);
+    } else {
+      pet.jump(0, -900);
+    }
   }
 
   // ---------- 行为的开始与结束 ----------
@@ -483,9 +834,21 @@ class Brain {
   finish(cur) {
     this.remember(cur.name);
     if (cur.name === 'chase') {
+      const won = Boolean(this.chase?.everCaught);
       this.chase = null;
       this.cooldowns.chase = 5;
       this.playUntil = 0;
+      if (won && !this.queue.length) this.queue = ['happy'];
+    }
+    if (cur.name === 'yarnPlay') {
+      const fun = Boolean(this.yarnState?.everBatted);
+      this.yarnState = null;
+      if (fun && !this.queue.length) this.queue = ['happy'];
+    }
+    if (cur.name === 'petted') {
+      const needSec = NUZZLE_AFTER - this.traits.clingy * 0.8;
+      if (this.pettedDuration >= needSec && !this.queue.length) this.queue = ['nuzzle'];
+      this.pettedDuration = 0;
     }
     if (cur.name === 'sleep' && !this.queue.length) {
       // 自然醒：有时先打个哈欠，再伸懒腰
@@ -493,21 +856,35 @@ class Brain {
     }
   }
 
-  choose() {
+  choose(pet, env) {
     const n = this.needs;
     if (this.userAway || n.energy < EXHAUSTED) {
       this.queue = SLEEP_CHAIN.slice(1);
       return SLEEP_CHAIN[0];
     }
 
+    const tr = this.traits;
     const weights = {
-      sit: 3,
+      sit: 3 + tr.clingy * 0.5,
       look: 2 + Math.max(0, 50 - n.mood) / 15, // 心情差时更爱一个人待着
-      walk: 1.5 + n.boredom / 20, // 越无聊越想溜达
+      walk: 1.5 + n.boredom / 20 + tr.playful * 0.6, // 越无聊/越活泼越想溜达
       stretch: 0.6,
+      groom: n.energy > 30 && n.mood >= 40 ? 0.55 + tr.clingy * 0.25 : 0, // 精神和心情都不错时偶尔舔毛洗脸
       yawn: n.energy < 50 ? 0.5 + (50 - n.energy) / 12 : 0.15, // 越困越常打哈欠
       nap: n.energy < SLEEPY ? 2 + (SLEEPY - n.energy) / 3 : 0, // 去睡觉（整串动作）
     };
+
+    // 如果上方有可达的普通窗口顶边，偶尔主动跳上去巡逻/打盹
+    let jumpCand = null;
+    if (pet && env?.platforms?.length && n.energy > 35 && !this.grumpy && (this.cooldowns.perchJump ?? 0) <= 0) {
+      jumpCand = findJumpPlatform(env.platforms, pet, { margin: pet.edgeMargin ?? EDGE_MARGIN, gravity: GRAVITY });
+      if (jumpCand) weights.perchJump = 0.75 + tr.playful * 0.85;
+    }
+    // 已经趴在窗口上时，过一阵子会自然跳回任务栏继续溜达
+    if (pet?.perched && (this.cooldowns.hopDown ?? 0) <= 0 && n.energy > 25) {
+      weights.hopDown = 0.45 + n.boredom / 140;
+    }
+
     for (const name of Object.keys(weights)) {
       if ((this.cooldowns[name] ?? 0) > 0) weights[name] = 0;
       if (name === this.lastName) weights[name] *= REPEAT_PENALTY ** this.repeatCount;
@@ -518,6 +895,7 @@ class Brain {
       this.queue = SLEEP_CHAIN.slice(1);
       return SLEEP_CHAIN[0];
     }
+    if (picked === 'perchJump') this.jumpTarget = jumpCand;
     return picked;
   }
 
@@ -544,10 +922,15 @@ class Brain {
 
     if (def.walk) {
       pet.walk(facing);
-    } else if (def.hop) {
-      pet.act('crouch'); // 先蹲下，tickWindup 里再跳
+    } else if (def.hop || def.perchJump || def.hopDown) {
+      const aimFacing = def.perchJump && this.jumpTarget ? Math.sign(this.jumpTarget.vx) || pet.facing : undefined;
+      pet.act('crouch', aimFacing); // 先蹲下，tickWindup 里再跳
     } else if (def.chase) {
       this.chase = { phase: 'run', crouch: 0, pounceCooldown: 0.3, quiet: 0 };
+    } else if (def.fetch) {
+      // 由 tickFetch 每帧奔向小鱼干
+    } else if (def.yarnPlay) {
+      this.yarnState = { batPause: 0, everBatted: false };
     } else {
       pet.act(def.pose, facing);
     }
@@ -569,7 +952,8 @@ class Brain {
       const cursorX = env.cursor?.x ?? pet.x;
       let dir = pet.x >= cursorX ? 1 : -1; // 背离鼠标的方向
       // 那边已经是墙了就往另一边走
-      if ((dir > 0 && pet.x > env.area.right - EDGE_MARGIN - 40) || (dir < 0 && pet.x < env.area.left + EDGE_MARGIN + 40)) dir = -dir;
+      const margin = pet.edgeMargin ?? EDGE_MARGIN;
+      if ((dir > 0 && pet.x > env.area.right - margin - 40) || (dir < 0 && pet.x < env.area.left + margin + 40)) dir = -dir;
       return dir;
     }
     if (def.walk) {
@@ -620,4 +1004,7 @@ function clamp(v, lo, hi) {
   return Math.min(Math.max(v, lo), hi);
 }
 
-module.exports = { Brain, BEHAVIORS, AWAY_AFTER, SLEEPY, RESTED, DOUBLE_CLICK, GRUMPY_TIME, FEED_COOLDOWN, DIZZY_SPEED };
+module.exports = {
+  Brain, BEHAVIORS, AWAY_AFTER, SLEEPY, RESTED, DOUBLE_CLICK, GRUMPY_TIME, FEED_COOLDOWN, DIZZY_SPEED,
+  DRAG_PROTEST_TIME, NUZZLE_AFTER,
+};

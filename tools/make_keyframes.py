@@ -53,19 +53,24 @@ def cat_layer(sprite_name, meta):
     return big, (round(CANVAS / 2 - w / 2), round(GROUND_FRAC * CANVAS - h)), s
 
 
-def place(sprite_name, meta):
-    """猫放在 16:9 的绿底中间（cat_layer 给的位置按正方形画面算，这里横向挪到中间）。"""
+def place(sprite_name, meta, flip=False):
+    """猫放在 16:9 的绿底中间（cat_layer 给的位置按正方形画面算，这里横向挪到中间）。flip=True 时水平镜像。"""
     big, (x, y), s = cat_layer(sprite_name, meta)
+    if flip:
+        big = big.transpose(Image.FLIP_LEFT_RIGHT)
     canvas = Image.new('RGBA', (KEYFRAME_W, CANVAS), BG + (255,))
     canvas.alpha_composite(big, (x + (KEYFRAME_W - CANVAS) // 2, y))
     return canvas.convert('RGB'), s
 
 
 def keyframe_files(name, spec):
-    """这个片段要生成哪几张图：[(文件名, 用哪个姿势)]"""
+    """这个片段要生成哪几张图：[(文件名, 用哪个姿势, 是否水平镜像)]"""
     if spec.get('last'):
-        return [(f'{name}-first.png', spec['keyframe']), (f'{name}-last.png', spec['last'])]
-    return [(f'{name}.png', spec['keyframe'])]
+        return [
+            (f'{name}-first.png', spec['keyframe'], False),
+            (f'{name}-last.png', spec['last'], bool(spec.get('last_flip'))),
+        ]
+    return [(f'{name}.png', spec['keyframe'], False)]
 
 
 def main():
@@ -77,14 +82,15 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     made = kept = 0
     for name, spec in CLIPS.items():
-        for file, sprite in keyframe_files(name, spec):
+        for file, sprite, flip in keyframe_files(name, spec):
             if (OUT / file).exists() and not opts.force:
                 kept += 1
                 continue
-            img, s = place(sprite, meta)
+            img, s = place(sprite, meta, flip=flip)
             img.save(OUT / file)
             made += 1
-            print(f'{file:20s} ← {sprite:8s} 放大 {s:.2f} 倍')
+            suffix = '（水平镜像）' if flip else ''
+            print(f'{file:20s} ← {sprite:14s} 放大 {s:.2f} 倍{suffix}')
     note = f'，{kept} 张已经有了没动（要重新生成加 --force）' if kept else ''
     print(f'生成了 {made} 张首尾帧{note}：{OUT}')
 

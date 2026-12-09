@@ -1,7 +1,7 @@
 {
   "name": "hachimi-desktop-pet",
   "productName": "桌宠哈基米",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "一只有自主行为的桌面宠物猫",
   "main": "src/main/main.js",
   "private": true,

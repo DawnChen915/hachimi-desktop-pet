@@ -29,6 +29,7 @@ FACES = {
     "front_happy": "happy",
     "front_surprised": "surprised",
     "front_angry": "angry",
+    "front_curious": "curious",
 }
 
 HEAD_ROWS = 0.70  # 只用表情头像上面这部分（头）来对齐，下面的胸口截断处不参与

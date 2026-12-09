@@ -10,6 +10,11 @@ const path = require('path');
 const SCHEMA = {
   sound: { default: 'normal', choices: ['normal', 'quiet', 'off'] }, // 声音：正常 / 小声 / 关
   hideInFullscreen: { default: true, choices: [true, false] }, // 有程序全屏时躲起来
+  scale: { default: 1, choices: [0.75, 1, 1.25, 1.5] }, // 体型缩放：小 / 标准 / 大 / 特大
+  opacity: { default: 1, choices: [1, 0.8, 0.5] }, // 不透明度：清晰 / 柔和 / 半透明
+  clickThrough: { default: false, choices: [true, false] }, // 鼠标穿透（专注模式，不响应点击）
+  perchOnWindows: { default: true, choices: [true, false] }, // 允许跳上和趴在普通程序窗口顶边
+  multiMonitor: { default: true, choices: [true, false] }, // 多显示器之间自由漫游
 };
 
 class Settings {

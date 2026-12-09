@@ -83,5 +83,10 @@
     "file": "front_angry.png",
     "w": 332,
     "h": 374
+  },
+  "front_curious": {
+    "file": "front_curious.png",
+    "w": 332,
+    "h": 374
   }
 }
