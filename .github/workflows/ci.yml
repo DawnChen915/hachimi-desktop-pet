@@ -27,6 +27,5 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: pip
       - run: python -m pip install pillow numpy scipy imageio-ffmpeg
       - run: python tools/test_import_clip.py
