@@ -31,6 +31,9 @@ MANIFEST = {
     'nom': ['nom.wav'],  # 嚼小鱼干
     'purr': ['purr.wav'],  # 被摸时打呼噜（循环播放）
     'thud': ['thud.wav'],  # 摔到地上
+    'scratch': ['scratch.wav'],  # 生气用爪子划屏幕玻璃
+    'tap': ['tap.wav'],  # 肉垫/小爪轻敲屏幕玻璃
+    'slide': ['slide.wav'],  # 肉垫贴着屏幕玻璃滑落
 }
 
 
@@ -302,6 +305,60 @@ def purr(rng, period=2.6):
     return np.fft.irfft(spec * gain, n)
 
 
+def scratch(rng):
+    """利爪划过屏幕玻璃的清脆“唰啦—吱”：锐利高频划擦 + 微弱玻璃谐振，清晰但不刺耳"""
+    dur = 0.34
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    u = t / dur
+    noise = rng.standard_normal(n)
+    # 三根爪尖依次错开 12ms 划过，产生立体的“唰啦”质感
+    env = curve([(0, 0), (0.08, 0.95), (0.35, 1.0), (0.72, 0.65), (1, 0)])(u)
+    scrape = band(noise, 2600, 7800, order=3)
+    scrape /= rms(scrape)
+    grit = band(noise, 1100, 2600, order=2)
+    grit /= rms(grit)
+    # 轻微玻璃滑擦高音（下滑一点，模拟爪尖划过屏幕表面）
+    f_glass = curve([(0, 4600), (0.4, 3900), (1, 3100)])(u)
+    phase = 2 * np.pi * np.cumsum(f_glass) / SR
+    ring = np.sin(phase) * (0.28 + 0.14 * smooth_noise(rng, n, 35))
+    # 开头利爪落下的清脆一敲
+    strike = band(noise, 1800, 6000) * np.exp(-t / 0.012) * 1.4
+    out = (scrape * 0.85 + grit * 0.35 + ring * 0.35) * env + strike * 0.45
+    return fade(out, ms=4)
+
+
+def tap(rng):
+    """肉垫/小爪轻敲屏幕玻璃的圆润“笃！”：柔和低中频玻璃闷响 + 轻脆表层触击"""
+    dur = 0.16
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    # 玻璃面板敲击的两个共振峰（柔和、圆润）
+    f1 = 360 * np.exp(-t / 0.03) + 210
+    body1 = np.sin(2 * np.pi * np.cumsum(f1) / SR) * np.exp(-t / 0.028)
+    body2 = np.sin(2 * np.pi * 640 * t) * np.exp(-t / 0.014) * 0.45
+    click = band(rng.standard_normal(n), 1200, 4200, order=2) * np.exp(-t / 0.005)
+    click = click / (rms(click[: int(0.015 * SR)]) + 1e-12) * 0.45
+    return fade(body1 + body2 + click, ms=3)
+
+
+def slide(rng):
+    """肉垫贴玻璃滑落的软萌“吱—溜~”：轻微断续下滑的橡胶/玻璃摩擦声"""
+    dur = 0.72
+    n = int(dur * SR)
+    t = np.arange(n) / SR
+    u = t / dur
+    # 柔和的粘滑频率（从 1150Hz 慢慢滑到 620Hz，带轻微卡顿颤音）
+    f = curve([(0, 1180), (0.35, 960), (0.7, 780), (1, 580)])(u)
+    f *= 1 + 0.035 * np.sin(2 * np.pi * 14 * t)
+    phase = 2 * np.pi * np.cumsum(f) / SR
+    squeak = (0.75 * np.sin(phase) + 0.25 * np.sin(2 * phase)) * (0.65 + 0.35 * np.sin(2 * np.pi * 7.5 * t) ** 2)
+    env = curve([(0, 0), (0.1, 0.8), (0.55, 0.9), (0.85, 0.55), (1, 0)])(u)
+    rub = band(rng.standard_normal(n), 900, 3200, order=2)
+    rub = rub / rms(rub) * 0.22
+    return fade((squeak * 0.65 + rub) * env, ms=8)
+
+
 SYNTHS = {
     'meow1.wav': (meow1, -18),  # 目标响度（均方根，dBFS）
     'meow2.wav': (meow2, -18),
@@ -314,6 +371,9 @@ SYNTHS = {
     'nom.wav': (nom, -24),
     'purr.wav': (purr, -22),
     'thud.wav': (thud, -20),
+    'scratch.wav': (scratch, -21),
+    'tap.wav': (tap, -22),
+    'slide.wav': (slide, -25),
 }
 
 

@@ -52,12 +52,17 @@ test('布局：窗口尺寸随体型缩放等比调整，边界缓存键感知�
   const sSmall = windowSize(CLIPS, catHeightFor(0.75));
   const sLarge = windowSize(CLIPS, catHeightFor(1.5));
 
-  assert.deepEqual(s1, { width: 262, height: 245 });
+  assert.ok(s1.width >= 262 && s1.height >= 245 && s1.width % 2 === 0);
+  for (const c of Object.values(CLIPS)) {
+    const sc = BASE_CAT_HEIGHT / c.unit;
+    assert.ok(s1.width / 2 >= Math.max(c.anchorX, c.cellW - c.anchorX) * sc, '窗口宽度应装得下所有已导入动画');
+    assert.ok(s1.height >= c.anchorY * sc, '窗口高度应装得下所有已导入动画');
+  }
   assert.ok(sSmall.width < s1.width && sSmall.height < s1.height);
   assert.ok(sLarge.width > s1.width && sLarge.height > s1.height);
 
   const b1 = boundsFor({ x: 800, y: 1000 }, s1);
-  assert.deepEqual(b1, { x: 800 - 131, y: 1000 - 245, width: 262, height: 245 });
+  assert.deepEqual(b1, { x: 800 - s1.width / 2, y: 1000 - s1.height, width: s1.width, height: s1.height });
   assert.notEqual(boundsKey(b1, 1), boundsKey(b1, 1.5), '不同缩放因子必须触发重设边界');
   assert.notEqual(boundsKey(b1, 1), boundsKey(boundsFor({ x: 800, y: 1000 }, sLarge), 1));
 });

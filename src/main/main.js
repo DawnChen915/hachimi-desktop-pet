@@ -13,6 +13,7 @@ const { catHeightFor, windowSize, boundsFor, boundsKey } = require('./layout');
 const { roamArea, unionBounds } = require('./displays');
 const { extractPlatforms, listVisibleWindows, queryWindowRect } = require('./windows');
 const { PropWorld } = require('./props');
+const { ScreenMarkWorld } = require('./marks');
 const { Logger } = require('./logger');
 const { CrashGuard } = require('./recovery');
 const { detectFullscreen, windowHandle } = require('./fullscreen');
@@ -53,6 +54,8 @@ protocol.registerSchemesAsPrivileged([
 let win = null;
 let propWin = null;
 let propWinReady = false;
+let marksWin = null;
+let marksWinReady = false;
 let tray = null;
 let pet = null;
 let brain = null;
@@ -60,6 +63,7 @@ let settings = null;
 let memory = null;
 let pendingGreeting = null;
 const props = new PropWorld();
+const marks = new ScreenMarkWorld();
 let logger = null;
 const crashGuard = new CrashGuard();
 let catHeight = catHeightFor(1);
@@ -76,6 +80,8 @@ let lastBounds = '';
 let lastStateKey = '';
 let lastPropBounds = '';
 let lastPropDrawKey = '';
+let lastMarksBounds = '';
+let lastMarksDrawKey = '';
 let locked = false; // 锁屏或休眠中
 let userIdleSec = 0;
 let idleCheckedAt = 0;
@@ -110,6 +116,7 @@ if (!app.requestSingleInstanceLock()) {
       memory.save(true);
     }
     if (propWin && !propWin.isDestroyed()) propWin.destroy();
+    if (marksWin && !marksWin.isDestroyed()) marksWin.destroy();
   });
   app.whenReady().then(start);
 }
@@ -236,15 +243,20 @@ function effectiveMultiMonitor() {
   return SELF_TEST || SNAPSHOT_PATH ? false : settings.get('multiMonitor');
 }
 
+function effectiveScreenMarks() {
+  return SELF_TEST || SNAPSHOT_PATH ? false : settings.get('screenMarks');
+}
+
 function ownHandles() {
   const out = [];
   if (win && !win.isDestroyed()) out.push(windowHandle(win));
   if (propWin && !propWin.isDestroyed()) out.push(windowHandle(propWin));
+  if (marksWin && !marksWin.isDestroyed()) out.push(windowHandle(marksWin));
   return out;
 }
 
 function desiredTickMs() {
-  if (!win || win.isDestroyed() || SELF_TEST || drag || pet.busy || props.active) return 1000 / TICK_HZ;
+  if (!win || win.isDestroyed() || SELF_TEST || drag || pet.busy || props.active || marks.active) return 1000 / TICK_HZ;
   return win.isVisible() ? 1000 / TICK_HZ : 1000 / HIDDEN_TICK_HZ;
 }
 
@@ -344,6 +356,10 @@ function createWindow() {
       props.clear();
       hidePropWindow();
     }
+    if (marks.active) {
+      marks.clear();
+      hideMarksWindow();
+    }
     sendVolume();
     sendActive(false);
     syncTickRate();
@@ -432,6 +448,99 @@ function syncPropOverlay() {
     pw.webContents.send('prop:draw', snap);
   }
   if (!pw.isVisible()) pw.showInactive();
+}
+
+/** 轻量透明屏幕痕迹覆盖窗（懒创建、点击穿透、无痕迹隐藏零开销） */
+function ensureMarksWindow() {
+  if (marksWin && !marksWin.isDestroyed()) return marksWin;
+  marksWinReady = false;
+  lastMarksBounds = '';
+  lastMarksDrawKey = '';
+  const wa = screen.getPrimaryDisplay().workArea;
+  const mw = new BrowserWindow({
+    x: wa.x,
+    y: wa.y,
+    width: wa.width,
+    height: wa.height,
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    focusable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'marks-preload.js'),
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  mw.setIgnoreMouseEvents(true);
+  mw.loadURL('app://pet/src/renderer/marks.html');
+  mw.webContents.once('did-finish-load', () => {
+    marksWinReady = true;
+    lastMarksDrawKey = '';
+  });
+  mw.on('closed', () => {
+    if (mw === marksWin) {
+      marksWin = null;
+      marksWinReady = false;
+    }
+  });
+  marksWin = mw;
+  return mw;
+}
+
+function hideMarksWindow() {
+  if (marksWin && !marksWin.isDestroyed() && marksWin.isVisible()) {
+    marksWin.hide();
+  }
+  lastMarksBounds = '';
+  lastMarksDrawKey = '';
+}
+
+function syncMarksOverlay() {
+  if (!effectiveScreenMarks() || !marks.active || !win || !win.isVisible()) {
+    hideMarksWindow();
+    return;
+  }
+  const anchor = marks.anchorPoint();
+  if (!anchor) {
+    hideMarksWindow();
+    return;
+  }
+  const disp = screen.getDisplayNearestPoint({ x: Math.round(anchor.x), y: Math.round(anchor.y) });
+  const wa = disp.workArea;
+  const snap = marks.snapshotForBounds(wa);
+  if (!snap) {
+    hideMarksWindow();
+    return;
+  }
+  const mw = ensureMarksWindow();
+  if (!marksWinReady) return;
+  const bKey = boundsKey(wa, disp.scaleFactor);
+  if (bKey !== lastMarksBounds) {
+    lastMarksBounds = bKey;
+    mw.setResizable(true);
+    mw.setBounds(wa);
+    mw.setResizable(false);
+    lastMarksDrawKey = '';
+  }
+  if (snap.key !== lastMarksDrawKey) {
+    lastMarksDrawKey = snap.key;
+    mw.webContents.send('marks:draw', snap);
+  }
+  if (!mw.isVisible()) mw.showInactive();
+}
+
+function clearScreenMarks() {
+  marks.clear();
+  hideMarksWindow();
 }
 
 function scheduleRecover() {
@@ -540,10 +649,13 @@ function syncWindowBounds(sizeChanged = false) {
 function onDisplayChanged() {
   if (!pet) return;
   lastBounds = '';
+  lastMarksBounds = '';
   lastPlatformScanAt = 0;
   const area = areaFor(pet.x, pet.y);
-  if (!area.openLeft && pet.x < area.left + pet.edgeMargin) pet.x = area.left + pet.edgeMargin;
-  if (!area.openRight && pet.x > area.right - pet.edgeMargin) pet.x = area.right - pet.edgeMargin;
+  if (pet.mode !== 'peek') {
+    if (!area.openLeft && pet.x < area.left + pet.edgeMargin) pet.x = area.left + pet.edgeMargin;
+    if (!area.openRight && pet.x > area.right - pet.edgeMargin) pet.x = area.right - pet.edgeMargin;
+  }
   if (pet.y > area.bottom) pet.y = area.bottom;
   if (win && !win.isDestroyed() && win.isVisible()) syncWindowBounds(false);
 }
@@ -591,6 +703,14 @@ function tick() {
   }
   syncPropOverlay();
 
+  if (marks.active && effectiveScreenMarks()) {
+    marks.update(dt, cursor);
+    for (const me of marks.takeEvents()) {
+      if (DEBUG && me.type === 'mark-wiped') console.log(`[marks] wiped ${me.markType}`);
+    }
+  }
+  syncMarksOverlay();
+
   if (brain) brain.update(dt * BRAIN_SPEED, pet, brainEnv(now, area, true, curPlatforms, cursor));
   pet.update(dt, area, curPlatforms);
 
@@ -614,11 +734,30 @@ function tick() {
       }
     }
     if (e.type === 'perch') memory?.record('perch');
+    if (e.type === 'climb-step') {
+      if (effectiveScreenMarks()) {
+        marks.addPawprint(e.x, e.y, { scale: pet.scale, side: e.side, angle: e.side * 0.18 });
+        ensureMarksWindow();
+      }
+      win.webContents.send('pet:fx', { type: 'sound', name: 'tap', gain: 0.28 });
+    }
+    if (e.type === 'slide-mark' && effectiveScreenMarks()) {
+      marks.addSlide(e.x, e.y, { scale: pet.scale });
+      ensureMarksWindow();
+    }
   }
   if (brain) {
     for (const e of brain.takeEvents()) {
       if (e.type === 'fx') win.webContents.send('pet:fx', { type: e.fx });
       if (e.type === 'sound') win.webContents.send('pet:fx', { type: 'sound', name: e.name });
+      if (e.type === 'screen-mark' && effectiveScreenMarks()) {
+        if (e.kind === 'scratch') marks.addScratch(e.x, e.y, { scale: e.scale ?? pet.scale, angle: e.angle, side: e.side, big: e.big });
+        else if (e.kind === 'pawprint') marks.addPawprint(e.x, e.y, { scale: e.scale ?? pet.scale, angle: e.angle, side: e.side, small: e.small });
+        else if (e.kind === 'fog') marks.addFog(e.x, e.y, { scale: e.scale ?? pet.scale });
+        else if (e.kind === 'ripple') marks.addRipple(e.x, e.y, { scale: e.scale ?? pet.scale });
+        ensureMarksWindow();
+      }
+      if (e.type === 'calm') marks.speedUpFade('scratch', 2.4);
       if (e.type === 'eat-fish') props.consumeFish();
       if (e.type === 'bat-yarn') {
         props.batYarn(e.dir);
@@ -630,8 +769,17 @@ function tick() {
         else if (e.name === 'petted' || e.name === 'squish') memory?.record('pet');
         else if (e.name === 'chase' || e.name === 'yarnPlay') memory?.record('play');
         else if (e.name === 'dizzy') memory?.record('angered');
+        else if (['screenClimb', 'screenRub', 'screenScratch', 'screenPeek', 'screenTap', 'screenPress', 'screenKnead'].includes(e.name)) {
+          memory?.record('screen-play');
+        }
       } else if (e.type === 'catch') {
         memory?.record('catch');
+      } else if (e.type === 'rub-rewarded') {
+        memory?.record('rub-reward');
+      } else if (e.type === 'knead-rewarded') {
+        memory?.record('knead-reward');
+      } else if (e.type === 'peek-found') {
+        memory?.record('peek-found');
       } else if (e.type === 'grumpy') {
         memory?.record('angered');
       }
@@ -696,8 +844,9 @@ function cursorLook() {
 
 function sendState(force = false) {
   if (!win || win.isDestroyed()) return;
-  // speed：走路、跑步的速度，原地转身停顿期间为 0，页面据此调整动画快慢
-  const speed = pet.mode === 'walk' && !pet.turning ? pet.walkSpeed : 0;
+  // speed：走路、跑步或正在攀爬的速度，原地转身或爬到顶悬停时为 0，页面据此调整动画快慢
+  const speed = pet.mode === 'walk' && !pet.turning ? pet.walkSpeed : pet.climbing ? pet.climbSpeed : 0;
+  const wall = pet.climbWall ?? pet.peekWall ?? null;
   const next = nextClipHint();
   const struggling = Boolean(brain?.struggling);
   const { lx, ly } = cursorLook();
@@ -707,13 +856,14 @@ function sendState(force = false) {
     facing: pet.facing,
     seq: pet.actSeq,
     speed,
+    wall,
     grumpy: Boolean(brain?.grumpy),
     struggling,
     lx,
     ly,
     next,
   };
-  const key = `${state.pose}|${state.facing}|${state.seq}|${speed}|${state.grumpy}|${struggling}|${lx}|${ly}|${next ?? ''}`;
+  const key = `${state.pose}|${state.facing}|${state.seq}|${speed}|${wall ?? ''}|${state.grumpy}|${struggling}|${lx}|${ly}|${next ?? ''}`;
   if (!force && key === lastStateKey) return;
   lastStateKey = key;
   win.webContents.send('pet:state', state);
@@ -787,6 +937,13 @@ function dragEnd() {
     }
   }
   drag = null;
+  // 拎到屏幕左/右外边缘半空轻轻松手时，顺势一爪扣住屏幕边往上爬！
+  const cling = pet.tryEdgeCling(areaFor(pet.x, pet.y), vx, vy);
+  if (cling) {
+    brain?.onEdgeCling(cling.wall);
+    syncTickRate();
+    return;
+  }
   pet.endDrag(vx, vy);
 }
 
@@ -888,7 +1045,7 @@ function profileMenu() {
       { label: `当前状态：精力 ${e} · 心情 ${m}`, enabled: false },
       { type: 'separator' },
       { label: `摸头 ${info.stats.pets} 次 · 投喂 ${info.stats.feeds} 次 · 逗玩 ${info.stats.plays} 次`, enabled: false },
-      { label: `扑中/拍球 ${info.stats.catches} 次 · 爬窗口 ${info.stats.perches} 次`, enabled: false },
+      { label: `扑中/拍球 ${info.stats.catches} 次 · 爬窗口 ${info.stats.perches} 次 · 屏幕互动 ${info.stats.screenPlays ?? 0} 次`, enabled: false },
       { type: 'separator' },
       {
         label: '清空互动档案',
@@ -897,6 +1054,28 @@ function profileMenu() {
           refreshTray();
         },
       },
+    ],
+  };
+}
+
+function screenInteractMenu() {
+  const cmd = (name) => () => {
+    if (!brain) return;
+    brain.command(name);
+    syncTickRate();
+  };
+  return {
+    label: '屏幕互动',
+    submenu: [
+      { label: '爬屏幕（扣住往上爬）', click: cmd('climb') },
+      { label: '贴屏蹭蹭（求撸撒娇）', click: cmd('rub') },
+      { label: '怒挠屏幕（划出爪痕）', click: cmd('scratch') },
+      { label: '屏边偷看（捉迷藏）', click: cmd('peek') },
+      { label: '敲屏幕玻璃（求关注）', click: cmd('tap') },
+      { label: '扁脸贴玻璃（发呆卖萌）', click: cmd('press') },
+      { label: '隔屏踩奶（呼噜治愈）', click: cmd('knead') },
+      { type: 'separator' },
+      { label: '擦干净屏幕痕迹', click: clearScreenMarks },
     ],
   };
 }
@@ -910,6 +1089,7 @@ function petMenu() {
     { label: '扔小鱼干（跑去捡着吃）', click: triggerThrowFish },
     { label: '抛蓝毛线球（玩 20 秒）', click: triggerYarnBall },
     { label: '羽毛逗猫棒（追鼠标 15 秒）', click: triggerFeatherWand },
+    screenInteractMenu(),
     sleeping ? { label: '叫醒它', click: cmd('wake') } : { label: '让它睡觉', click: cmd('sleep') },
     { type: 'separator' },
   ];
@@ -949,6 +1129,16 @@ function settingsMenu() {
         checked: settings.get('multiMonitor'),
         click: (item) => {
           settings.set('multiMonitor', item.checked);
+          refreshTray();
+        },
+      },
+      {
+        label: '屏幕互动留痕（爪痕 / 肉垫 / 雾气）',
+        type: 'checkbox',
+        checked: settings.get('screenMarks'),
+        click: (item) => {
+          settings.set('screenMarks', item.checked);
+          if (!item.checked) clearScreenMarks();
           refreshTray();
         },
       },
@@ -1051,6 +1241,7 @@ function refreshTray() {
     { label: '扔小鱼干', click: triggerThrowFish },
     { label: '抛蓝毛线球', click: triggerYarnBall },
     { label: '羽毛逗猫棒', click: triggerFeatherWand },
+    screenInteractMenu(),
     { type: 'separator' },
   ];
   const profile = profileMenu();
@@ -1192,8 +1383,10 @@ function onRendererReady() {
   // 自检模式：可以用 --snapshot-pose=walk --snapshot-facing=1 指定姿势，
   // 截下窗口画面、打印窗口位置，然后退出。
   if (args['snapshot-pose']) {
-    const facing = Number(args['snapshot-facing'] || -1);
-    win.webContents.send('pet:state', { pose: args['snapshot-pose'], facing });
+    const pose = args['snapshot-pose'];
+    const facing = Number(args['snapshot-facing'] || (pose === 'peek' ? 1 : -1));
+    const speed = pose === 'climb' ? 56 : 0;
+    win.webContents.send('pet:state', { pose, facing, speed });
   }
   if (args['snapshot-fx']) {
     // 比如 --snapshot-fx=hearts，稍等一下再放，好让截图时特效正飘在半空

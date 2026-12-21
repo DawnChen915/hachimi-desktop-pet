@@ -27,5 +27,14 @@
   ],
   "thud": [
     "thud.wav"
+  ],
+  "scratch": [
+    "scratch.wav"
+  ],
+  "tap": [
+    "tap.wav"
+  ],
+  "slide": [
+    "slide.wav"
   ]
 }

@@ -474,3 +474,208 @@ function drawSweat(ctx, p, k) {
   ctx.fillStyle = '#6ec6ff';
   ctx.fill();
 }
+
+// ---------- 屏幕互动专属前景叠加（贴玻璃压痕微光、滑落雾痕、蹭屏腮红、尖锐爪光弧、敲屏波纹） ----------
+
+/** 绘制两头尖锐、中间略粗的凌厉弯月爪光路径 */
+function slashBladePath(ctx, x0, y0, cx, cy, x1, y1, halfW) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.quadraticCurveTo(cx + nx * halfW, cy + ny * halfW, x1, y1);
+  ctx.quadraticCurveTo(cx - nx * halfW, cy - ny * halfW, x0, y0);
+  ctx.closePath();
+}
+
+/** 贴玻璃瞬间的一圈柔和磨砂压痕环与三道微光抓痕（衬托猫原本的 3D 立体小爪，不贴扁平假爪） */
+function drawGlassGripHint(ctx, x, y, sc, intensity, dir = 1) {
+  if (intensity <= 0.05) return;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = intensity * 0.72;
+
+  // 肉垫压在玻璃上的微弱磨砂气晕
+  const g = ctx.createRadialGradient(0, 0, 1 * sc, 0, 0, 18 * sc);
+  g.addColorStop(0, 'rgba(255, 240, 245, 0.42)');
+  g.addColorStop(0.65, 'rgba(255, 255, 255, 0.16)');
+  g.addColorStop(1, 'rgba(255, 255, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(0, 0, 18 * sc, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 扣住屏幕边缘/玻璃时的细亮弧形发力反光
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.lineWidth = 1.9 * sc;
+  ctx.beginPath();
+  ctx.arc(0, -4 * sc, (10 + 4 * intensity) * sc, Math.PI * 1.12, Math.PI * 1.88);
+  ctx.stroke();
+
+  // 三颗极细小的抓握微光点
+  ctx.fillStyle = '#ffffff';
+  for (const dx of [-5, 0, 5]) {
+    ctx.beginPath();
+    ctx.arc(dx * sc * dir, -12 * sc, 1.4 * sc, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/**
+ * 屏幕互动姿势的前景细节层（与哈基米 3D 立体毛绒画风融合）：
+ *   climb   交替在左右 3D 前爪位置闪现贴玻璃压痕光晕与抓握微光
+ *   slide   从两只 3D 前爪向上拉出淡淡玻璃磨砂拖痕 + 两侧下滑速度线
+ *   rub     贴脸蹭屏时的粉嫩害羞腮红 + 温暖玻璃反光柔晕
+ *   scratch 两爪狠挠屏幕瞬间的尖锐三道弯月爪光弧
+ *   peek    屏边探头时边缘轻柔高光与灵动小闪星
+ *   tap     拍玻璃瞬间在爪前荡开的清脆双层玻璃涟漪光环
+ */
+export function drawPoseOverlay(ctx, dpr, kind, poseTime, rect, state = {}, { dedicated = false } = {}) {
+  if (!kind || !rect) return;
+  const hx = headX(rect);
+  const u = unit(rect);
+  const sc = fxScale(rect);
+  const top = rect.y;
+
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  switch (kind) {
+    case 'climb': {
+      if (dedicated) break;
+      const climbing = (state.speed ?? 0) > 0;
+      const phase = poseTime * Math.PI * 2 * 1.45;
+      const wave = climbing ? Math.sin(phase) : 0;
+      const leftGrip = climbing ? Math.max(0, wave) : 0.45;
+      const rightGrip = climbing ? Math.max(0, -wave) : 0.45;
+
+      // 紧贴 held 动画真实 3D 左右前爪位置：柔和玻璃扣握微光
+      drawGlassGripHint(ctx, hx - u * 0.21, top + u * (0.56 - 0.08 * leftGrip), sc, leftGrip, -1);
+      drawGlassGripHint(ctx, hx + u * 0.21, top + u * (0.56 - 0.08 * rightGrip), sc, rightGrip, 1);
+      break;
+    }
+
+    case 'slide': {
+      if (dedicated) break;
+      const py = top + u * 0.56;
+      // 两只 3D 前爪正上方拉出的透明玻璃摩擦雾带
+      for (const side of [-1, 1]) {
+        const px = hx + side * u * 0.2;
+        const grad = ctx.createLinearGradient(px, py - 46 * sc, px, py + 6 * sc);
+        grad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+        grad.addColorStop(0.55, 'rgba(255, 246, 250, 0.38)');
+        grad.addColorStop(1, 'rgba(255, 240, 246, 0.55)');
+        ctx.beginPath();
+        ctx.moveTo(px, py - 44 * sc);
+        ctx.lineTo(px, py + 4 * sc);
+        ctx.lineWidth = 10 * sc;
+        ctx.strokeStyle = grad;
+        ctx.stroke();
+      }
+      // 身体两侧轻轻向上的下滑气流线，增强滑稽失重感
+      ctx.globalAlpha = 0.62;
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.lineWidth = 2.0 * sc;
+      const flow = ((poseTime * 95) % 26) * sc;
+      for (const side of [-1, 1]) {
+        const sx = hx + side * u * 0.44;
+        ctx.beginPath();
+        ctx.moveTo(sx, top + u * 0.24 - flow * 0.45);
+        ctx.lineTo(sx, top + u * 0.44 - flow * 0.45);
+        ctx.moveTo(sx + side * 6 * sc, top + u * 0.38 - flow * 0.3);
+        ctx.lineTo(sx + side * 6 * sc, top + u * 0.53 - flow * 0.3);
+        ctx.stroke();
+      }
+      break;
+    }
+
+    case 'rub': {
+      // 贴屏幕蹭蹭：实拍视频已自带软糯脸颊贴屏蹭动，仅叠一抹极轻柔的暖粉玻璃光晕提甜度
+      const rub = Math.sin(poseTime * Math.PI * 1.4);
+      const sheenX = hx + rub * 12 * sc;
+      const sheenY = top + u * 0.42;
+      const sheen = ctx.createRadialGradient(sheenX, sheenY, 4 * sc, sheenX, sheenY, 36 * sc);
+      sheen.addColorStop(0, 'rgba(255, 232, 240, 0.22)');
+      sheen.addColorStop(1, 'rgba(255, 232, 240, 0)');
+      ctx.fillStyle = sheen;
+      ctx.beginPath();
+      ctx.arc(sheenX, sheenY, 36 * sc, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
+
+    case 'scratch': {
+      // 精准对齐 scratch.webp 两次实拍出爪瞬间：0.56s 右侧爪斜划、1.00s 左侧爪反手斜划
+      const slashes = [
+        { start: 0.54, dur: 0.34, dir: 1, ox: u * 0.14, oy: u * 0.36 },
+        { start: 0.98, dur: 0.34, dir: -1, ox: -u * 0.14, oy: u * 0.44 },
+      ];
+      for (const sl of slashes) {
+        const p = (poseTime - sl.start) / sl.dur;
+        if (p < 0 || p > 1) continue;
+        const grow = smoothstep(p / 0.32);
+        const fade = 1 - smoothstep((p - 0.42) / 0.58);
+        ctx.save();
+        ctx.translate(hx + sl.ox, top + sl.oy);
+        ctx.rotate(sl.dir * -0.56);
+        ctx.globalAlpha = fade;
+        const span = 52 * sc * grow;
+        const claws = [
+          { off: -13 * sc, len: span * 0.85, w: 2.8 * sc },
+          { off: 0, len: span * 1.05, w: 3.5 * sc },
+          { off: 13 * sc, len: span * 0.82, w: 2.6 * sc },
+        ];
+        for (const c of claws) {
+          // 炽红怒气外晕
+          slashBladePath(ctx, -c.len, c.off, 0, c.off - 6 * sc, c.len, c.off, c.w * 1.65);
+          ctx.fillStyle = 'rgba(255, 76, 88, 0.55)';
+          ctx.fill();
+          // 锋利炽白爪刃
+          slashBladePath(ctx, -c.len, c.off, 0, c.off - 6 * sc, c.len, c.off, c.w * 0.72);
+          ctx.fillStyle = '#ffffff';
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+      break;
+    }
+
+    case 'tap': {
+      // 精准对齐 tap.webp 三次抬爪轻敲玻璃的时刻（0.55s / 0.95s / 1.33s），在真实粉肉垫前弹出玻璃波纹
+      const times = [0.55, 0.95, 1.33];
+      for (let i = 0; i < times.length; i++) {
+        const p = (poseTime - times[i]) / 0.42;
+        if (p < 0 || p > 1) continue;
+        const ease = 1 - (1 - p) * (1 - p);
+        const px = hx + u * 0.24;
+        const py = top + u * 0.62;
+
+        ctx.globalAlpha = (1 - p) * 0.92;
+        ctx.beginPath();
+        ctx.arc(px, py, (7 + 22 * ease) * sc, 0, Math.PI * 2);
+        ctx.lineWidth = 3.2 * sc * (1 - 0.5 * p);
+        ctx.strokeStyle = 'rgba(70, 110, 165, 0.28)';
+        ctx.stroke();
+        ctx.lineWidth = 1.8 * sc * (1 - 0.5 * p);
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+
+        if (p < 0.45) {
+          ctx.globalAlpha = (1 - p / 0.45) * 0.85;
+          starPath(ctx, px, py, 4.5 * sc * (1 - p));
+          ctx.fillStyle = '#fff5b8';
+          ctx.fill();
+        }
+      }
+      break;
+    }
+  }
+
+  ctx.restore();
+}

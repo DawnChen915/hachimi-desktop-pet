@@ -15,6 +15,7 @@ const SCHEMA = {
   clickThrough: { default: false, choices: [true, false] }, // 鼠标穿透（专注模式，不响应点击）
   perchOnWindows: { default: true, choices: [true, false] }, // 允许跳上和趴在普通程序窗口顶边
   multiMonitor: { default: true, choices: [true, false] }, // 多显示器之间自由漫游
+  screenMarks: { default: true, choices: [true, false] }, // 屏幕互动留痕（爪痕 / 肉垫印 / 雾气，鼠标可擦除）
 };
 
 class Settings {

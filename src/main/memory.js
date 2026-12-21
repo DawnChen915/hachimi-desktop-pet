@@ -35,6 +35,7 @@ function defaultData(nowDate) {
       clicks: 0, // 单击次数
       angered: 0, // 被惹生气或甩晕次数
       perches: 0, // 跳上程序窗口顶边次数
+      screenPlays: 0, // 屏幕互动次数（爬屏、蹭屏、挠屏、偷看、敲屏）
     },
   };
 }
@@ -144,6 +145,25 @@ class Memory {
       case 'perch':
         s.perches++;
         break;
+      case 'screen-play':
+        s.screenPlays++;
+        this.addAffection(0.4);
+        break;
+      case 'rub-reward':
+        s.pets++;
+        s.screenPlays++;
+        this.addAffection(1.8);
+        break;
+      case 'knead-reward':
+        s.pets++;
+        s.screenPlays++;
+        this.addAffection(1.6);
+        break;
+      case 'peek-found':
+        s.plays++;
+        s.screenPlays++;
+        this.addAffection(1.4);
+        break;
       default:
         return;
     }
@@ -183,7 +203,7 @@ class Memory {
     if (total < 8) return { id: 'gentle', label: '乖巧小猫咪', clingy: 0, playful: 0, tsundere: 0 };
 
     const clingy = clamp((s.pets * 1.1 + s.feeds * 1.4) / Math.max(12, total * 1.5), 0, 1);
-    const playful = clamp((s.plays * 1.3 + s.catches * 0.8 + s.perches * 0.5) / Math.max(12, total * 1.5), 0, 1);
+    const playful = clamp((s.plays * 1.3 + s.catches * 0.8 + s.perches * 0.5 + s.screenPlays * 0.45) / Math.max(12, total * 1.5), 0, 1);
     const tsundere = clamp((s.angered * 2.2) / Math.max(10, total), 0, 1);
 
     let id = 'gentle';

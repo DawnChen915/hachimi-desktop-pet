@@ -96,6 +96,15 @@ const BEHAVIORS = {
   yarnPlay: { yarnPlay: true, duration: [22, 22], allowAir: true }, // 追着蓝毛线球拍飞弹墙玩耍
   perchJump: { perchJump: true, windup: 0.2, duration: [0.45, 0.45], sound: 'trill', cooldown: 35 }, // 瞄准跳上程序窗口顶边
   hopDown: { hopDown: true, windup: 0.16, duration: [0.35, 0.35], sound: 'trill', cooldown: 20 }, // 从窗口跳回任务栏
+  // 屏幕互动（第四面墙）：均已拥有专属逐帧视频动画，循环动作按整圈对齐、一次性动作精确匹配动画时长
+  screenClimb: { screenClimb: true, pose: 'climb', duration: [5.0, 8.0], cooldown: 55, needs: { boredom: -16, mood: 5, energy: -4 } }, // 扣住屏幕一步步往上爬
+  screenSlide: { screenSlide: true, pose: 'slide', duration: [8.0, 8.0], sound: 'slide', needs: { boredom: -6, mood: 4 } }, // 贴着屏幕玻璃慢悠悠滑落
+  screenRub: { pose: 'rub', duration: [3.5, 4.5], loopFit: true, fx: 'hearts', cooldown: 50, needs: { mood: 5, boredom: -6 } }, // 贴屏蹭蹭求撸（页面跟着姿势放轻柔呼噜声，收到抚摸时咕噜撒娇）
+  screenScratch: { pose: 'scratch', duration: [2.4, 2.4], fx: 'anger', sound: 'hiss', cooldown: 10, needs: { mood: -8, boredom: -5 } }, // 生气用爪子把屏幕划出印子（对齐 scratch.webp 2.40s）
+  screenPeek: { screenPeek: true, pose: 'peek', duration: [6.0, 8.5], cooldown: 70, needs: { boredom: -10, mood: 4 } }, // 屏边偷看捉迷藏
+  screenTap: { pose: 'tap', duration: [2.8, 2.8], cooldown: 55, needs: { boredom: -8, mood: 2 } }, // 仰头轻敲屏幕玻璃求关注（对齐 tap.webp 2.80s）
+  screenPress: { pose: 'press', duration: [4.5, 4.5], loopFit: true, cooldown: 60, needs: { boredom: -6, mood: 2 } }, // 扁脸贴玻璃发呆卖萌
+  screenKnead: { pose: 'knead', duration: [3.0, 4.6], loopFit: true, fx: 'hearts', cooldown: 60, needs: { mood: 8, boredom: -8 } }, // 高好感/心情好时隔屏踩奶（页面循环呼噜声）
   // 过渡动作（有动画时才做，见 transitionBefore）
   sitdown: { pose: 'sitdown', duration: [1.2, 1.2] }, // 侧身站着 → 转过来正面坐下
   standup: { pose: 'standup', clip: 'sitdown', facing: 'next', duration: [1.2, 1.2] }, // 倒着播：站起来转过身去
@@ -109,8 +118,9 @@ const STANCE = {
   sit: 'front', drowsy: 'front', yawn: 'front', groom: 'front', happy: 'front', curious: 'front',
   paw: 'front', nuzzle: 'front', squish: 'front', surprised: 'front', angry: 'front',
   petted: 'front', eat: 'front', dizzy: 'front', sitdown: 'front', getup: 'front',
+  slide: 'front', rub: 'front', scratch: 'front', peek: 'front', tap: 'front', press: 'front', knead: 'front',
   sleep: 'lying', liedown: 'lying',
-  pout: 'back', refuse: 'back',
+  pout: 'back', refuse: 'back', climb: 'back',
 };
 const TRANSITIONS = { 'side>front': 'sitdown', 'front>side': 'standup', 'front>lying': 'liedown', 'lying>front': 'getup', 'lying>side': 'getup' };
 const CALM = ['sit', 'look', 'walk', 'stretch', 'drowsy', 'yawn', 'sleep', 'groom']; // 自己做的事，换的时候可以先过渡
@@ -158,7 +168,8 @@ class Brain {
     this.reaction = null; // 待执行的反应 { name, follow }，下一帧打断当前行为
     this.lastName = null;
     this.repeatCount = 0; // lastName 连续出现了几次
-    this.cooldowns = {};
+    // 刚启动前十几二十秒先在任务栏稳稳溜达待机，再自然展开自主屏幕探索互动（手动菜单/边缘吸附不受冷却限制）
+    this.cooldowns = { screenClimb: 18, screenRub: 22, screenPeek: 28, screenTap: 25, screenPress: 32, screenKnead: 36 };
     this.userAway = false;
     this.events = [];
 
@@ -185,6 +196,16 @@ class Brain {
     this.dragDizzyPending = false;
     this.jumpTarget = null; // 准备起跳上去的窗口平台信息 { vx, vy, platform }
     this.yarnState = null; // 玩毛线球的内部状态 { batPause }
+    this.grumpyPokes = 0; // 生气期间被继续戳的次数：第 1 下哼一声不理，第 2 下直接怒挠屏幕
+    this.climbState = null; // 爬屏幕的内部状态 { phase, wall, hangTimer, maxClimbSec, endWithSlide }
+    this.peekState = null; // 屏边偷看的内部状态 { phase, wall, peekTimer, approachTime, marked }
+    this.pendingClimbWall = null; // 拖拽贴边轻放时预设的攀爬边
+    this.rubFogStage = 0; // 贴屏蹭蹭已释放的雾气阶段（0 → 1 → 2）
+    this.scratchStage = 0; // 怒挠屏幕已划出的爪痕次数（0 → 1 → 2）
+    this.angryScratched = false; // 普通生气发作时是否已顺手划出一道小抓痕
+    this.tapStage = 0; // 敲屏幕玻璃已敲击次数（0 → 1 → 2 → 3）
+    this.pressFogDone = false; // 扁脸贴玻璃发呆是否已哈出呼吸白雾
+    this.kneadStage = 0; // 隔屏踩奶留下左右小肉垫印的计数
   }
 
   get traits() {
@@ -258,7 +279,14 @@ class Brain {
     }
   }
 
-  /** 右键菜单：feed 喂小鱼干 / throw-fish 扔小鱼干 / yarn 抛毛线球 / play 逗猫棒 / sleep 去睡 / wake 叫醒 */
+  /** 拎到屏幕左/右外边缘轻放：顺势扣住屏幕边开始往上爬 */
+  onEdgeCling(wall) {
+    this.pendingClimbWall = wall === 'left' || wall === 'right' ? wall : null;
+    this.emit({ type: 'sound', name: 'trill' });
+    this.react('screenClimb');
+  }
+
+  /** 右键菜单：feed 喂小鱼干 / throw-fish 扔小鱼干 / yarn 抛毛线球 / play 逗猫棒 / sleep 去睡 / wake 叫醒 / climb / rub / scratch / peek / tap */
   command(name) {
     switch (name) {
       case 'feed':
@@ -290,6 +318,47 @@ class Brain {
         }
         this.playUntil = this.clock + PLAY_TIME;
         this.react(this.sleeping ? 'stretch' : 'chase', this.sleeping ? ['chase'] : []);
+        return true;
+      case 'climb':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'screenClimb', this.sleeping ? ['screenClimb'] : []);
+        return true;
+      case 'rub':
+        this.react(this.sleeping ? 'stretch' : 'screenRub', this.sleeping ? ['screenRub'] : []);
+        return true;
+      case 'scratch':
+        this.react('screenScratch');
+        return true;
+      case 'peek':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'screenPeek', this.sleeping ? ['screenPeek'] : []);
+        return true;
+      case 'tap':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'screenTap', this.sleeping ? ['screenTap'] : []);
+        return true;
+      case 'press':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'screenPress', this.sleeping ? ['screenPress'] : []);
+        return true;
+      case 'knead':
+        if (this.needs.energy < 15) {
+          this.react('yawn');
+          return false;
+        }
+        this.react(this.sleeping ? 'stretch' : 'screenKnead', this.sleeping ? ['screenKnead'] : []);
         return true;
       case 'sleep':
         if (!this.sleeping) this.react(SLEEP_CHAIN[0], SLEEP_CHAIN.slice(1));
@@ -335,7 +404,8 @@ class Brain {
     this.tickPresence(env);
     this.trackCursor(now, env);
     for (const k of Object.keys(this.cooldowns)) this.cooldowns[k] -= dt;
-    this.tickClicks(now);
+    if (!this.grumpy) this.grumpyPokes = 0;
+    this.tickClicks(now, pet);
     this.tickStroking(dt, now, pet);
     this.tickSquish(dt, now);
     this.tickDragging(dt, pet);
@@ -351,6 +421,8 @@ class Brain {
         this.queue = [];
         this.chase = null;
         this.yarnState = null;
+        this.climbState = null;
+        this.peekState = null;
       }
       if (pet.mode === 'dragged') {
         this.reaction = null;
@@ -360,12 +432,24 @@ class Brain {
     }
 
     if (this.reaction) {
+      // 正在高处爬屏或贴屏滑落时收到地面指令（如喂小鱼干、蹭屏、睡觉）：先松爪落地，保留指令待落地立刻执行，不被下落打断吞掉
+      const rDef = BEHAVIORS[this.reaction.name];
+      const needsGround = rDef && !rDef.screenClimb && !rDef.screenSlide && !rDef.allowAir && this.reaction.name !== 'surprised';
+      if (needsGround && (pet.mode === 'climb' || pet.mode === 'slide') && pet.y < env.area.bottom - 1) {
+        if (this.current) this.remember(this.current.name);
+        this.current = null;
+        this.climbState = null;
+        pet.jump(0, 0);
+        return;
+      }
       const { name, follow } = this.reaction;
       this.reaction = null;
       if (this.current) this.remember(this.current.name);
       this.current = null;
       this.chase = null;
       this.yarnState = null;
+      this.climbState = null;
+      this.peekState = null;
       this.queue = [name, ...follow];
     } else if (this.current) {
       if (CURIOUS_FROM.includes(this.current.name) && this.wantsFlinch(now, pet, env)) {
@@ -407,12 +491,25 @@ class Brain {
       if (this.current.name === 'chase') this.tickChase(dt, now, pet, env);
       if (this.current.name === 'fetch') this.tickFetch(pet, env);
       if (this.current.name === 'yarnPlay') this.tickYarnPlay(dt, pet, env);
+      if (this.current.name === 'screenClimb') this.tickScreenClimb(dt, pet, env);
+      if (this.current.name === 'screenSlide') this.tickScreenSlide(pet);
+      if (this.current.name === 'screenRub') this.tickScreenRub(pet);
+      if (this.current.name === 'screenScratch') this.tickScreenScratch(pet);
+      if (this.current.name === 'angry') this.tickAngry(pet);
+      if (this.current.name === 'screenPeek') this.tickScreenPeek(dt, pet, env);
+      if (this.current.name === 'screenTap') this.tickScreenTap(pet);
+      if (this.current.name === 'screenPress') this.tickScreenPress(pet);
+      if (this.current.name === 'screenKnead') this.tickScreenKnead(pet);
       if (this.current.name === 'curious' && env.cursor && Math.abs(env.cursor.x - pet.x) > 16) {
         pet.facing = Math.sign(env.cursor.x - pet.x);
       }
       if (this.current.windup !== undefined) this.tickWindup(pet);
       if (!this.isDone(this.current)) return;
       this.finish(this.current);
+      if (pet.busy) {
+        this.current = null;
+        return;
+      }
     }
     const next = this.queue.length ? this.queue.shift() : this.choose(pet, env);
     this.begin(next, pet, env);
@@ -422,9 +519,19 @@ class Brain {
 
   tickNeeds(dt, pet, env) {
     let kind = 'rest';
-    if (pet.mode === 'dragged' || pet.mode === 'air' || this.current?.name === 'chase' || this.current?.name === 'yarnPlay') kind = 'excited';
-    else if (pet.mode === 'walk') kind = 'walk';
-    else if (pet.mode === 'idle' && pet.action === 'sleep') kind = 'sleep';
+    if (
+      pet.mode === 'dragged' ||
+      pet.mode === 'air' ||
+      this.current?.name === 'chase' ||
+      this.current?.name === 'yarnPlay' ||
+      this.current?.name === 'screenClimb'
+    ) {
+      kind = 'excited';
+    } else if (pet.mode === 'walk' || pet.mode === 'slide') {
+      kind = 'walk';
+    } else if (pet.mode === 'idle' && pet.action === 'sleep') {
+      kind = 'sleep';
+    }
 
     const night = env.hour >= 23 || env.hour < 7;
     let dEnergy = RATES.energy[kind];
@@ -462,8 +569,8 @@ class Brain {
 
   // ---------- 点击 ----------
 
-  tickClicks(now) {
-    for (const t of this.clickQueue) this.handleClick(t);
+  tickClicks(now, pet) {
+    for (const t of this.clickQueue) this.handleClick(t, pet);
     this.clickQueue = [];
     // 单击后等一小会儿，确定不是双击，再开心
     if (this.pendingClick !== null && now - this.pendingClick >= DOUBLE_CLICK) {
@@ -472,7 +579,7 @@ class Brain {
     }
   }
 
-  handleClick(t) {
+  handleClick(t, pet) {
     this.recentClicks = this.recentClicks.filter((c) => t - c < ANGRY_WINDOW);
     this.recentClicks.push(t);
 
@@ -484,6 +591,7 @@ class Brain {
     if (this.recentClicks.length >= ANGRY_CLICKS) {
       this.recentClicks = [];
       this.pendingClick = null;
+      this.grumpyPokes = 0;
       this.grumpyUntil = t + GRUMPY_TIME + Math.round(this.traits.tsundere * 6);
       this.react('angry', ['sulk', 'pout']);
       this.emit({ type: 'grumpy' });
@@ -491,8 +599,61 @@ class Brain {
     }
     if (this.grumpyUntil > t) {
       this.pendingClick = null;
-      // 还在生气，扭头不理。刚被点生气、还没来得及发作（比如正在半空中）的，先让它把气发出来
-      if (this.reaction?.name !== 'angry') this.react('refuse');
+      // 还在生气：第 1 下扭头哼一声，继续戳（第 2 下起）就忍无可忍把屏幕挠花！
+      if (this.reaction?.name !== 'angry') {
+        this.grumpyPokes++;
+        if (this.grumpyPokes >= 2 && (this.cooldowns.screenScratch ?? 0) <= 0) {
+          this.grumpyPokes = 0;
+          this.react('screenScratch');
+        } else {
+          this.react('refuse');
+        }
+      }
+      return;
+    }
+    // 爬屏或滑落时被点到：脚一滑吓一跳，松爪掉下来
+    if (pet && (pet.mode === 'climb' || pet.mode === 'slide') && !this.reaction) {
+      this.pendingClick = null;
+      const pushDir = pet.climbWall === 'left' ? 1 : pet.climbWall === 'right' ? -1 : -pet.facing || 1;
+      pet.jump(pushDir * 110, -180);
+      this.emit({ type: 'fx', fx: 'shock' });
+      this.emit({ type: 'sound', name: 'yelp' });
+      this.react('surprised');
+      return;
+    }
+    // 屏边偷看时被点到：捉迷藏被发现了！欢快蹦回桌面
+    if (pet && pet.mode === 'peek' && !this.reaction) {
+      this.pendingClick = null;
+      const inward = pet.peekWall === 'left' ? 1 : -1;
+      this.needs.mood = clamp(this.needs.mood + 10, 0, 100);
+      this.emit({ type: 'peek-found' });
+      this.emit({ type: 'fx', fx: 'hearts' });
+      this.emit({ type: 'sound', name: 'trill' });
+      pet.jump(inward * 240, -400);
+      this.react('happy');
+      return;
+    }
+    // 贴屏蹭蹭求撸时点它：立刻开心回应撒娇
+    if (this.current?.name === 'screenRub' && !this.reaction) {
+      this.pendingClick = null;
+      this.needs.mood = clamp(this.needs.mood + 10, 0, 100);
+      this.emit({ type: 'rub-rewarded' });
+      this.react('nuzzle');
+      return;
+    }
+    // 扁脸贴玻璃发呆时戳它小鼻子：吓一跳退开，紧接着被逗乐
+    if (this.current?.name === 'screenPress' && !this.reaction) {
+      this.pendingClick = null;
+      this.needs.mood = clamp(this.needs.mood + 6, 0, 100);
+      this.react('surprised', ['happy']);
+      return;
+    }
+    // 隔屏踩奶时点它：超幸福回应蹭蹭撒娇
+    if (this.current?.name === 'screenKnead' && !this.reaction) {
+      this.pendingClick = null;
+      this.needs.mood = clamp(this.needs.mood + 10, 0, 100);
+      this.emit({ type: 'knead-rewarded' });
+      this.react('nuzzle');
       return;
     }
     if (this.pendingClick !== null && t - this.pendingClick < DOUBLE_CLICK) {
@@ -513,6 +674,7 @@ class Brain {
     if (this.grumpy) {
       if (now - this.strokeStart >= CALM_DOWN) {
         this.grumpyUntil = 0;
+        this.grumpyPokes = 0;
         if (this.traits.tsundere >= 0.4) this.needs.mood = clamp(this.needs.mood + 10, 0, 100);
         this.react('happy');
         this.emit({ type: 'calm' });
@@ -527,10 +689,26 @@ class Brain {
       }
       return;
     }
+    // 正在贴屏蹭蹭求撸或隔屏踩奶时收到摸头：双倍开心奖励！
+    if ((name === 'screenRub' || name === 'screenKnead') && !this.reaction && !pet.busy) {
+      this.needs.mood = clamp(this.needs.mood + 12, 0, 100);
+      this.emit({ type: name === 'screenKnead' ? 'knead-rewarded' : 'rub-rewarded' });
+      this.emit({ type: 'fx', fx: 'hearts' });
+      this.emit({ type: 'sound', name: 'trill' });
+      this.pettedDuration = 0;
+      this.react('petted');
+      return;
+    }
+    // 正在爬屏时挠它肚子：痒得松爪贴屏滑下来
+    if (pet.mode === 'climb' && !this.reaction) {
+      this.emit({ type: 'fx', fx: 'hearts' });
+      this.react('screenSlide');
+      return;
+    }
     if (name === 'petted') {
       this.current.elapsed = 0; // 还在摸，继续享受
       this.pettedDuration += dt;
-    } else if (name !== 'chase' && name !== 'squish' && !this.reaction && !pet.busy) {
+    } else if (name !== 'chase' && name !== 'squish' && name !== 'screenPeek' && !this.reaction && !pet.busy) {
       this.pettedDuration = 0;
       this.react('petted');
     }
@@ -800,6 +978,208 @@ class Brain {
     pet.walk(toward, RUN_SPEED);
   }
 
+  // ---------- 屏幕互动（爬屏 / 滑落 / 蹭屏 / 挠屏 / 偷看 / 敲屏） ----------
+
+  /** 爬屏幕：一步步往上爬 → 爬到高处扒着悬停张望一会儿 → 贴屏滑落或轻盈跳下 */
+  tickScreenClimb(dt, pet, env) {
+    const cs = this.climbState;
+    if (!cs) {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    if (pet.mode !== 'climb') {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    if (cs.phase === 'climb') {
+      if (pet.climbDone || this.current.elapsed >= cs.maxClimbSec) {
+        pet.climbDone = true;
+        cs.phase = 'hang';
+        cs.hangTimer = 1.2 + this.rng() * 1.1;
+        this.current.duration = Math.max(this.current.duration, this.current.elapsed + cs.hangTimer + 0.2);
+        this.emit({ type: 'fx', fx: 'curious' });
+      }
+      return;
+    }
+    // 扒在高处回头张望一小会儿，然后滑落或跳下来
+    cs.hangTimer -= dt;
+    if (cs.hangTimer <= 0) {
+      this.current.elapsed = Infinity;
+      if (cs.endWithSlide) {
+        this.queue = ['screenSlide'];
+      } else {
+        const dir = cs.wall === 'left' ? 1 : cs.wall === 'right' ? -1 : this.rng() < 0.5 ? -1 : 1;
+        pet.jump(dir * 135, -220);
+      }
+    }
+  }
+
+  /** 贴屏滑落：滑到任务栏或程序窗口顶边自动结束 */
+  tickScreenSlide(pet) {
+    if (pet.mode !== 'slide') {
+      this.current.elapsed = Infinity;
+      if (!this.queue.length) this.queue = ['sit'];
+    }
+  }
+
+  /** 贴屏蹭蹭：脸蛋贴玻璃蹭出暖呼呼的呼吸雾气与粉鼻印 */
+  tickScreenRub(pet) {
+    const el = this.current.elapsed;
+    const sc = pet.scale ?? 1;
+    if (this.rubFogStage === 0 && el >= 0.5) {
+      this.rubFogStage = 1;
+      this.emit({ type: 'screen-mark', kind: 'fog', x: pet.x, y: pet.y - Math.round(pet.catTop * 0.54), scale: sc });
+    } else if (this.rubFogStage === 1 && el >= 2.0) {
+      this.rubFogStage = 2;
+      this.emit({ type: 'screen-mark', kind: 'fog', x: pet.x + 8 * sc, y: pet.y - Math.round(pet.catTop * 0.52), scale: sc });
+    }
+  }
+
+  /** 怒挠屏幕：精准卡帧对齐 scratch.webp 两次出爪瞬间（0.58s 右侧爪下划、1.02s 左侧爪反手下划） */
+  tickScreenScratch(pet) {
+    const el = this.current.elapsed;
+    const sc = pet.scale ?? 1;
+    if (this.scratchStage === 0 && el >= 0.58) {
+      this.scratchStage = 1;
+      this.emit({ type: 'sound', name: 'scratch' });
+      this.emit({ type: 'fx', fx: 'paw' });
+      this.emit({
+        type: 'screen-mark',
+        kind: 'scratch',
+        big: true,
+        x: pet.x + 18 * sc,
+        y: pet.y - Math.round(pet.catTop * 0.64),
+        angle: -0.6,
+        side: 1,
+        scale: sc,
+      });
+    } else if (this.scratchStage === 1 && el >= 1.02) {
+      this.scratchStage = 2;
+      this.emit({ type: 'sound', name: 'scratch' });
+      this.emit({ type: 'fx', fx: 'paw' });
+      this.emit({
+        type: 'screen-mark',
+        kind: 'scratch',
+        big: true,
+        x: pet.x - 18 * sc,
+        y: pet.y - Math.round(pet.catTop * 0.54),
+        angle: 0.58,
+        side: -1,
+        scale: sc,
+      });
+    }
+  }
+
+  /** 普通生气发作（连点 5 下）：在哈气高潮顺手划出一道小爪痕，不改变原有行为序列 */
+  tickAngry(pet) {
+    if (!this.angryScratched && this.current.elapsed >= 0.48) {
+      this.angryScratched = true;
+      const sc = pet.scale ?? 1;
+      this.emit({ type: 'sound', name: 'scratch' });
+      this.emit({
+        type: 'screen-mark',
+        kind: 'scratch',
+        big: false,
+        x: pet.x,
+        y: pet.y - Math.round(pet.catTop * 0.58),
+        angle: -0.56,
+        side: pet.facing || 1,
+        scale: sc,
+      });
+    }
+  }
+
+  /** 屏边偷看：先快步走到物理屏边 → 半个身子躲到屏外探头偷看 → 结束时轻跳回桌面 */
+  tickScreenPeek(dt, pet, env) {
+    const ps = this.peekState;
+    const a = env.area;
+    if (!ps || !a) {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    const margin = pet.edgeMargin ?? EDGE_MARGIN;
+    if (ps.phase === 'approach') {
+      ps.approachTime += dt;
+      const targetX = ps.wall === 'right' ? a.right - margin : a.left + margin;
+      const dx = targetX - pet.x;
+      if (Math.abs(dx) <= 28 || ps.approachTime >= 4.5) {
+        ps.phase = 'peeking';
+        ps.peekTimer = 3.2 + this.rng() * 2.0;
+        this.current.duration = Math.max(this.current.duration, this.current.elapsed + ps.peekTimer + 0.2);
+        pet.peek(ps.wall);
+      } else {
+        pet.walk(Math.sign(dx), RUN_SPEED * 0.72);
+      }
+      return;
+    }
+    if (pet.mode !== 'peek') {
+      this.current.elapsed = Infinity;
+      return;
+    }
+    ps.peekAge += dt;
+    if (!ps.marked && ps.peekAge >= 0.35) {
+      ps.marked = true;
+      const sc = pet.scale ?? 1;
+      this.emit({ type: 'fx', fx: 'curious' });
+      this.emit({
+        type: 'screen-mark',
+        kind: 'pawprint',
+        small: true,
+        x: ps.wall === 'right' ? a.right - 16 * sc : a.left + 16 * sc,
+        y: pet.y - Math.round(pet.catTop * 0.52),
+        side: ps.wall === 'right' ? -1 : 1,
+        angle: ps.wall === 'right' ? -0.55 : 0.55,
+        scale: sc,
+      });
+    }
+    ps.peekTimer -= dt;
+    if (ps.peekTimer <= 0) {
+      this.current.elapsed = Infinity;
+      const inward = ps.wall === 'right' ? -1 : 1;
+      pet.jump(inward * 185, -310);
+    }
+  }
+
+  /** 敲屏幕玻璃：精准对齐 tap.webp 三次抬爪轻敲玻璃的时刻（0.55s / 0.95s / 1.33s） */
+  tickScreenTap(pet) {
+    const el = this.current.elapsed;
+    const sc = pet.scale ?? 1;
+    const times = [0.55, 0.95, 1.33];
+    while (this.tapStage < times.length && el >= times[this.tapStage]) {
+      const idx = this.tapStage++;
+      // tap.webp 中抬起贴玻璃的粉肉垫小前爪位于猫右侧胸口高度
+      const tx = pet.x + 34 * sc;
+      const ty = pet.y - Math.round(pet.catTop * 0.42);
+      this.emit({ type: 'sound', name: 'tap' });
+      this.emit({ type: 'screen-mark', kind: 'ripple', x: tx, y: ty, scale: sc });
+      if (idx === 2) {
+        this.emit({ type: 'screen-mark', kind: 'pawprint', small: true, x: tx, y: ty, side: 1, angle: 0.12, scale: sc });
+      }
+    }
+  }
+
+  /** 扁脸贴玻璃发呆：脸贴着玻璃哈出一团圆圆的呼吸白雾 */
+  tickScreenPress(pet) {
+    if (!this.pressFogDone && this.current.elapsed >= 0.85) {
+      this.pressFogDone = true;
+      const sc = pet.scale ?? 1;
+      this.emit({ type: 'screen-mark', kind: 'fog', x: pet.x, y: pet.y - Math.round(pet.catTop * 0.52), scale: sc });
+    }
+  }
+
+  /** 隔屏踩奶：左右粉肉垫交替按压玻璃，轻留一对小肉垫印 */
+  tickScreenKnead(pet) {
+    const el = this.current.elapsed;
+    const sc = pet.scale ?? 1;
+    if (this.kneadStage === 0 && el >= 0.7) {
+      this.kneadStage = 1;
+      this.emit({ type: 'screen-mark', kind: 'pawprint', small: true, x: pet.x - 24 * sc, y: pet.y - Math.round(pet.catTop * 0.44), side: -1, angle: -0.14, scale: sc });
+    } else if (this.kneadStage === 1 && el >= 1.75) {
+      this.kneadStage = 2;
+      this.emit({ type: 'screen-mark', kind: 'pawprint', small: true, x: pet.x + 24 * sc, y: pet.y - Math.round(pet.catTop * 0.48), side: 1, angle: 0.14, scale: sc });
+    }
+  }
+
   /** 蹲够了就跳（双击、跳上窗口顶边、从窗口跳下）。跳起来以后身体在空中，交还给物理 */
   tickWindup(pet) {
     const cur = this.current;
@@ -845,6 +1225,8 @@ class Brain {
       this.yarnState = null;
       if (fun && !this.queue.length) this.queue = ['happy'];
     }
+    if (cur.name === 'screenClimb') this.climbState = null;
+    if (cur.name === 'screenPeek') this.peekState = null;
     if (cur.name === 'petted') {
       const needSec = NUZZLE_AFTER - this.traits.clingy * 0.8;
       if (this.pettedDuration >= needSec && !this.queue.length) this.queue = ['nuzzle'];
@@ -872,6 +1254,14 @@ class Brain {
       groom: n.energy > 30 && n.mood >= 40 ? 0.55 + tr.clingy * 0.25 : 0, // 精神和心情都不错时偶尔舔毛洗脸
       yawn: n.energy < 50 ? 0.5 + (50 - n.energy) / 12 : 0.15, // 越困越常打哈欠
       nap: n.energy < SLEEPY ? 2 + (SLEEPY - n.energy) / 3 : 0, // 去睡觉（整串动作）
+      // 屏幕互动（第四面墙）：探索爬屏、求撸蹭屏、屏边偷看、无聊敲屏、生气挠屏
+      screenClimb: n.energy > 40 && !this.grumpy && !pet?.perched ? 0.45 + n.boredom / 110 + tr.playful * 0.65 : 0,
+      screenRub: n.energy > 30 && !this.grumpy ? 0.42 + tr.clingy * 0.75 + (this.clock - this.lastStroke > 50 ? 0.25 : 0) : 0,
+      screenPeek: n.energy > 38 && !this.grumpy && !pet?.perched && hasClosedEdge(env?.area) ? 0.35 + tr.playful * 0.4 + tr.tsundere * 0.3 : 0,
+      screenTap: n.energy > 32 && !this.grumpy && n.boredom > 48 ? 0.38 + (n.boredom - 48) / 80 + tr.clingy * 0.35 : 0,
+      screenPress: n.energy > 30 && !this.grumpy ? 0.35 + (n.boredom > 40 ? 0.25 : 0) : 0,
+      screenKnead: n.energy > 35 && !this.grumpy && n.mood >= 62 ? 0.4 + tr.clingy * 0.7 : 0,
+      screenScratch: this.grumpy && n.energy > 20 ? 1.8 : n.mood < 25 && n.energy > 25 ? 0.4 + tr.tsundere * 0.45 : 0,
     };
 
     // 如果上方有可达的普通窗口顶边，偶尔主动跳上去巡逻/打盹
@@ -931,9 +1321,48 @@ class Brain {
       // 由 tickFetch 每帧奔向小鱼干
     } else if (def.yarnPlay) {
       this.yarnState = { batPause: 0, everBatted: false };
+    } else if (def.screenClimb) {
+      const a = env.area;
+      const presetWall = this.pendingClimbWall;
+      this.pendingClimbWall = null;
+      const nearLeft = !a.openLeft && pet.x <= a.left + (pet.edgeMargin ?? EDGE_MARGIN) + 80;
+      const nearRight = !a.openRight && pet.x >= a.right - (pet.edgeMargin ?? EDGE_MARGIN) - 80;
+      const wall = presetWall ?? (nearLeft ? 'left' : nearRight ? 'right' : null);
+      const span = Math.max(200, a.bottom - a.top);
+      const frac = 0.32 + this.rng() * 0.32; // 爬到屏幕高度的 32%~64%
+      const targetY = Math.max(a.top + pet.catTop + 28, Math.round(a.bottom - span * frac));
+      if (!(presetWall && pet.mode === 'climb')) {
+        pet.climb(targetY, { wall });
+      }
+      this.climbState = {
+        phase: 'climb',
+        wall: pet.climbWall,
+        hangTimer: 0,
+        maxClimbSec: 3.4 + this.rng() * 1.8,
+        endWithSlide: this.rng() < 0.65,
+      };
+    } else if (def.screenSlide) {
+      pet.slide();
+    } else if (def.screenPeek) {
+      const a = env.area;
+      const wall = pickClosedEdge(a, pet.x, this.rng);
+      if (!wall) {
+        // 如果左右两侧都接壤其他显示器没有物理边框，退回成好奇张望
+        pet.act('curious');
+        this.peekState = null;
+      } else {
+        this.peekState = { phase: 'approach', wall, peekTimer: 0, peekAge: 0, approachTime: 0, marked: false };
+      }
     } else {
       pet.act(def.pose, facing);
     }
+
+    if (name === 'screenRub') this.rubFogStage = 0;
+    if (name === 'screenScratch') this.scratchStage = 0;
+    if (name === 'angry') this.angryScratched = false;
+    if (name === 'screenTap') this.tapStage = 0;
+    if (name === 'screenPress') this.pressFogDone = false;
+    if (name === 'screenKnead') this.kneadStage = 0;
 
     if (def.needs) {
       for (const [k, v] of Object.entries(def.needs)) this.needs[k] = clamp(this.needs[k] + v, 0, 100);
@@ -998,6 +1427,25 @@ function weightedPick(weights, rng) {
     if (r <= 0) return name;
   }
   return entries[entries.length - 1][0];
+}
+
+function hasClosedEdge(area) {
+  if (!area) return false;
+  return !area.openLeft || !area.openRight;
+}
+
+function pickClosedEdge(area, x, rng) {
+  if (!area) return null;
+  const canL = !area.openLeft;
+  const canR = !area.openRight;
+  if (!canL && !canR) return null;
+  if (canL && !canR) return 'left';
+  if (!canL && canR) return 'right';
+  const distL = Math.abs(x - area.left);
+  const distR = Math.abs(area.right - x);
+  // 倾向于去离自己更近的屏幕边缘，减少跑路时间
+  if (Math.abs(distL - distR) > 160) return distL < distR ? 'left' : 'right';
+  return rng() < 0.5 ? 'left' : 'right';
 }
 
 function clamp(v, lo, hi) {

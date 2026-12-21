@@ -64,6 +64,15 @@ CLIPS = {
     'paw': dict(batch=5, title='伸爪轻拍鼠标', keyframe='front_curious', loop=False, duration=(0.8, 1.5), facing='left'),
     'nuzzle': dict(batch=5, title='撒娇蹭蹭', keyframe='front_happy', loop=False, duration=(1.2, 2.2), facing='front'),
     'groom': dict(batch=5, title='舔毛洗脸', keyframe='front', loop=True, cycle=False, loop_len=(2.0, 4.5), facing='front'),
+    # 第六批：屏幕互动动作（需先用 Nano Banana 3 生成专属 16:9 绿幕首尾帧，再生成纯绿幕视频导入）
+    'climb': dict(batch=6, title='爬屏幕（正面贴玻璃向上爬）', keyframe='front', loop=True, cycle=True, loop_len=(0.8, 3.0), facing='front'),
+    'slide': dict(batch=6, title='贴屏滑落', keyframe='front_surprised', loop=True, cycle=False, loop_len=(1.2, 4.0), facing='front'),
+    'rub': dict(batch=6, title='贴屏蹭蹭求撸', keyframe='front_happy', loop=True, cycle=False, loop_len=(1.5, 4.5), facing='front'),
+    'scratch': dict(batch=6, title='怒挠屏幕', keyframe='front_angry', loop=False, duration=(1.4, 2.4), facing='front'),
+    'peek': dict(batch=6, title='屏边偷看', keyframe='front_curious', loop=True, cycle=False, loop_len=(1.5, 4.5), facing='front'),
+    'tap': dict(batch=6, title='轻敲屏幕玻璃', keyframe='front_curious', loop=False, duration=(1.8, 2.8), facing='front'),
+    'press': dict(batch=6, title='扁脸贴玻璃发呆', keyframe='front_curious', loop=True, cycle=False, loop_len=(1.5, 4.5), facing='front'),
+    'knead': dict(batch=6, title='隔屏踩奶', keyframe='front_happy', loop=True, cycle=True, loop_len=(0.9, 3.5), facing='front'),
 }
 
 

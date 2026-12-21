@@ -68,6 +68,16 @@ const POSES = {
   standup: { clip: 'sitdown', reverse: true, sprite: 'side', row: 1, anim: 'breathe', facesLeft: true, once: true, smooth: true },
   liedown: { sprite: 'sleep', row: 2, anim: 'sleep', once: true, smooth: true },
   getup: { clip: 'liedown', reverse: true, sprite: 'front', row: 1, anim: 'breathe', once: true, smooth: true },
+  // 屏幕互动（第四面墙）：均已配备专属 3D 逐帧动画（climb / slide / rub / scratch / peek / tap），
+  // 播放真实动画时不叠加多余程序摇晃，保留精微贴屏光效（爪光、敲屏波纹、轻柔腮红）
+  climb: { sprite: 'front', row: 1, anim: 'climb', overlay: 'climb', pop: 0.3 },
+  slide: { sprite: 'front_surprised', row: 1, anim: 'slide', overlay: 'slide', pop: -0.4 },
+  rub: { sprite: 'front_happy', row: 1, anim: 'rub', overlay: 'rub', hearts: true, pop: 0.4, loop: 'purr' },
+  scratch: { sprite: 'front_angry', row: 1, anim: 'scratch', overlay: 'scratch', pop: 0.8, once: true },
+  peek: { sprite: 'front_curious', row: 1, anim: 'peek', facesRight: true, pop: 0.3 },
+  tap: { sprite: 'front_curious', row: 1, anim: 'tap', overlay: 'tap', pop: 0.3, once: true },
+  press: { sprite: 'front_curious', row: 1, anim: 'breathe', pop: 0.3 },
+  knead: { sprite: 'front_happy', row: 1, anim: 'purr', hearts: true, pop: 0.4, loop: 'purr' },
 };
 
 // 这些清醒正面姿势会在鼠标靠近时顺着鼠标方向微微偏头/倾身
@@ -76,6 +86,7 @@ const LOOK_POSES = new Set(['sit', 'curious', 'drowsy', 'groom', 'happy', 'paw']
 const SIDE_TURN_POSES = new Set(['walk', 'run', 'look', 'crouch', 'stretch', 'air']);
 
 function clipNameFor(poseName) {
+  if (getClipMeta(poseName)) return poseName;
   return POSES[poseName]?.clip ?? poseName;
 }
 
@@ -97,6 +108,7 @@ const CLIP_CUES = {
   curious: { curious: 0.25 },
   paw: { trill: 0.35, paw: 0.55 }, // 抬爪挥拍高点时弹出爪影星光
   nuzzle: { trill: 0.25, hearts: 0.45 },
+  scratch: { anger: 0.2, hiss: 0.35 },
 };
 const THUD_FROM = 1000; // 落地速度（DIP/秒）超过这个才“咚”一声（双击原地跳落地约 900，不算）
 
@@ -218,6 +230,7 @@ function clipView(clip, k) {
  * 按猫在屏幕上的实际速度播快一点或慢一点，脚就踩在地上不打滑。
  */
 function clipRate(clip) {
+  if (clip.name === 'climb' && !state.speed) return 0.22; // 爬到高处悬停张望时放缓喘口气
   if (!clip.groundSpeed || !state.speed) return 1;
   return clamp(state.speed / (clip.groundSpeed * catHeight), 0.5, 2);
 }
@@ -352,8 +365,9 @@ function frame(t) {
   let shakeX = 0; // 左右发抖
   let pivot = null; // null 表示绕脚底转
 
-  // 朝向与立体转身：侧身同姿势或跨侧身姿势（如 look → walk）掉头时走 3D 立体转身，永不压成纸片
-  const targetFlip = view.facesLeft ? -state.facing : 1;
+  // 朝向与立体转身：侧身同姿势或跨侧身姿势（如 look → walk）掉头时走 3D 立体转身，永不压成纸片；
+  // facesRight（如 peek 原图扒在左侧边向右探头）在右边偷看（facing = -1）时自动水平镜像贴齐右边框
+  const targetFlip = pose.facesRight ? state.facing : view.facesLeft ? -state.facing : 1;
   const isSideTurn = SIDE_TURN_POSES.has(poseName);
   if (poseChanged) {
     const crossSideTurn = prevFacesLeft && isSideTurn && state.facing !== shownFacing;
@@ -603,6 +617,101 @@ function frame(t) {
       if (state.struggling) bob += 2 * Math.sin(time * 18);
       break;
     }
+    case 'climb': {
+      // 爬屏幕：speed > 0 时左右爪交替发力往上蹬，一伸一缩；到顶悬停时轻轻晃动张望
+      const wallLean = state.wall === 'left' ? -5.5 : state.wall === 'right' ? 5.5 : 0;
+      if ((state.speed ?? 0) > 0) {
+        const step = Math.sin(poseTime * Math.PI * 2 * 1.45);
+        const reach = Math.abs(step);
+        sy *= 1.02 + 0.055 * reach;
+        sx *= 0.96 - 0.022 * reach;
+        tilt += wallLean + 6.0 * step;
+        shakeX += 3.2 * step;
+        bob += -3.5 * reach;
+      } else {
+        const sway = Math.sin(time * 2.5);
+        sy *= 1.035 + 0.015 * Math.sin(time * 2.1);
+        sx *= 0.975;
+        tilt += wallLean + 2.8 * sway;
+      }
+      break;
+    }
+    case 'slide': {
+      // 贴屏滑落：身子略微拉长，带滑稽的玻璃摩擦微振
+      const squeak = Math.sin(poseTime * 11);
+      sy *= 1.065 + 0.025 * squeak;
+      sx *= 0.935 - 0.015 * squeak;
+      shakeX += 1.6 * Math.sin(time * 24);
+      tilt += 2.2 * Math.sin(time * 5.5);
+      break;
+    }
+    case 'rub': {
+      // 贴屏蹭蹭求撸：靠近玻璃微微放大、软糯压扁脸蛋左右蹭，伴随呼噜微振
+      const rub = Math.sin(poseTime * Math.PI * 1.85);
+      const press = 0.5 + 0.5 * Math.abs(rub);
+      const purr = 0.005 * Math.sin(time * 2 * Math.PI * 22);
+      sx *= 1.1 + 0.035 * press - purr;
+      sy *= 1.04 - 0.03 * press + purr;
+      shakeX += 10.5 * rub;
+      tilt += 8.5 * rub;
+      bob += 2.5 * press;
+      break;
+    }
+    case 'scratch': {
+      // 怒挠屏幕：蓄力发抖 → 0.34s 扑爪猛划第 1 下 → 0.92s 反手猛划第 2 下
+      const s1 = poseTime >= 0.28 && poseTime <= 0.62 ? envelope((poseTime - 0.28) / 0.34) : 0;
+      const s2 = poseTime >= 0.86 && poseTime <= 1.2 ? envelope((poseTime - 0.86) / 0.34) : 0;
+      const coil = poseTime < 0.28 ? 1 : 0;
+      if (coil) {
+        shakeX += 2.2 * Math.sin(time * 75);
+        sy *= 0.94;
+        sx *= 1.05;
+      } else if (s1 > 0) {
+        sx *= 1 + 0.13 * s1;
+        sy *= 1 + 0.11 * s1;
+        bob += -8 * s1;
+        tilt += -11.5 * s1;
+        shakeX += -9 * s1;
+      } else if (s2 > 0) {
+        sx *= 1 + 0.15 * s2;
+        sy *= 1 + 0.12 * s2;
+        bob += -9 * s2;
+        tilt += 11.5 * s2;
+        shakeX += 9 * s2;
+      } else {
+        sx *= 1.03;
+        sy *= 0.99;
+      }
+      break;
+    }
+    case 'peek': {
+      // 屏边偷看：从物理屏幕边缘往里歪着探出半个小脑袋好奇打量
+      const dir = state.facing >= 0 ? 1 : -1;
+      const gentle = Math.sin(time * 2.1);
+      tilt += dir * (22 + 3.2 * gentle);
+      shakeX += dir * 3.5 * Math.sin(time * 1.5);
+      sy *= 1.01 + 0.015 * gentle;
+      sx *= 0.99;
+      break;
+    }
+    case 'tap': {
+      // 敲屏幕玻璃：0.35s / 0.90s / 1.45s 节奏性前倾轻敲三下
+      const times = [0.35, 0.9, 1.45];
+      let k = 0;
+      let side = -1;
+      for (let i = 0; i < times.length; i++) {
+        const p = (poseTime - (times[i] - 0.14)) / 0.36;
+        if (p >= 0 && p <= 1) {
+          k = envelope(p);
+          side = i % 2 === 0 ? -1 : 1;
+        }
+      }
+      sx *= 1.04 + 0.07 * k;
+      sy *= 1.04 + 0.05 * k;
+      bob += -4.5 * k;
+      tilt += side * 5.2 * k;
+      break;
+    }
   }
 
   // 视线跟随微倾：清醒的正面姿势在鼠标靠近时会轻轻偏向鼠标方向，抬头仰望
@@ -645,7 +754,8 @@ function frame(t) {
   const hasParticles = effects.update(dt, pose, catRect, { grumpy: state.grumpy && poseName !== 'angry', side: faceSide() });
 
   // 按需重绘：高刷屏或 15fps 待机动画里，如果画面、变形、粒子和尺寸都没有变化，就跳过清屏和贴图
-  const renderKey = `${view.id}|${canvas.width}x${canvas.height}|${Math.round(catHeight)}|${Math.round(flip * 1000)}|${Math.round(sx * 1000)}|${Math.round(sy * 1000)}|${Math.round(bob * 10)}|${Math.round(tilt * 100)}|${Math.round(shakeX * 10)}|${pivot ? `${Math.round(pivot.x)},${Math.round(pivot.y)}` : ''}`;
+  const overlayTick = pose.overlay ? Math.floor(poseTime * 60) : 0;
+  const renderKey = `${view.id}|${canvas.width}x${canvas.height}|${Math.round(catHeight)}|${Math.round(flip * 1000)}|${Math.round(sx * 1000)}|${Math.round(sy * 1000)}|${Math.round(bob * 10)}|${Math.round(tilt * 100)}|${Math.round(shakeX * 10)}|${overlayTick}|${pivot ? `${Math.round(pivot.x)},${Math.round(pivot.y)}` : ''}`;
   if (dirty || hasParticles || hadParticles || renderKey !== lastRenderKey) {
     if (view.img && view.img.width !== 0) {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -653,6 +763,11 @@ function frame(t) {
       ctx.setTransform(new DOMMatrix([dpr, 0, 0, dpr, 0, 0]).multiply(m));
       ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(view.img, view.sx, view.sy, view.w, view.h, 0, 0, view.w, view.h);
+      if (pose.overlay) {
+        effects.drawPoseOverlay(ctx, dpr, pose.overlay, poseTime, catRect, state, {
+          dedicated: Boolean(getClipMeta(poseName)),
+        });
+      }
       effects.draw(ctx, dpr);
       lastRenderKey = renderKey;
       hadParticles = hasParticles;
@@ -807,7 +922,7 @@ window.pet.onFx((fx) => {
   }
   const key = fx.type === 'sound' ? fx.name : fx.type;
   const at = clipMetaFor(state.pose) ? CLIP_CUES[state.pose]?.[key] ?? 0 : 0;
-  if (fx.type === 'sound') cue(at, () => sound.play(fx.name));
+  if (fx.type === 'sound') cue(at, () => sound.play(fx.name, fx.gain ?? 1));
   else cue(at, () => effects.emit(fx.type, catRect, { side: faceSide(fx.type) }));
 });
 

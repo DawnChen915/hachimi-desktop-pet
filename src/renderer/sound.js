@@ -4,7 +4,7 @@
 // 音量由主进程决定（菜单里的“声音”，窗口藏起来时为 0）；闲置或静音后自动挂起 AudioContext 省电。
 
 const DIR = '../../assets/sounds/';
-const VOICE = new Set(['meow', 'trill', 'yelp', 'yawn']); // 叫声：每次音高随机变一点
+const VOICE = new Set(['meow', 'trill', 'yelp', 'yawn', 'scratch', 'tap']); // 叫声与拍挠声：每次音高微调不机械
 const IDLE_SUSPEND_MS = 5000; // 没有声音播放超过这么久就挂起音频引擎
 
 let ctx = null;
